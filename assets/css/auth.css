@@ -1,0 +1,32 @@
+/* Login and registration pages (the 2025 version repeated these rules inside each page). */
+.auth-page {
+  margin: 0;
+  min-height: 100vh;
+  background: linear-gradient(to right, #dae3f1 50%, #03132b 50%);
+  font-family: 'Segoe UI', sans-serif;
+}
+
+.top-logo { position: absolute; top: 20px; left: 30px; display: flex; align-items: center; z-index: 10; text-decoration: none; }
+.top-logo img { width: 35px; height: 35px; margin-right: 10px; }
+.top-logo span { font-weight: bold; color: #1a53a8; font-size: 1.1rem; }
+
+.login-container { display: flex; align-items: center; justify-content: center; min-height: 100vh; padding: 80px 16px 24px; }
+.login-card { background: #fff; border-radius: 10px; box-shadow: 0 0 20px rgba(0, 0, 0, 0.1); max-width: 900px; width: 100%; display: flex; overflow: hidden; }
+.login-image { flex: 1; background: #fff url('../../a.png') no-repeat center center / contain; min-height: 420px; }
+.login-form { flex: 1; padding: 40px; display: flex; flex-direction: column; justify-content: center; }
+.login-heading { color: #041c41; font-weight: bold; margin-bottom: 24px; text-align: center; }
+
+.form-group { position: relative; margin-bottom: 18px; }
+.form-group i { position: absolute; left: 15px; top: 50%; transform: translateY(-50%); color: #1a53a8; }
+.form-group .form-control, .form-group .form-select { border-radius: 50px; padding-left: 45px; }
+
+.btn-custom { background-color: #041c41; border-radius: 50px; color: #fff; font-weight: bold; }
+.btn-custom:hover, .btn-custom:focus { background-color: #0d3c91; color: #fff; }
+.text-blue { color: #1a53a8; }
+.hint { font-size: .8rem; color: #6c757d; margin: -10px 0 14px 16px; }
+
+@media (max-width: 768px) {
+  .auth-page { background: #dae3f1; }
+  .login-image { display: none; }
+  .login-form { padding: 28px 22px; }
+}

@@ -1,0 +1,257 @@
+html {
+  overflow-x: hidden;
+  width: 100%;
+}
+
+body {
+  overflow: hidden;
+  width: 100%;
+  position: relative;
+}
+
+/* This will ensure AOS animations don't cause horizontal overflow */
+[data-aos] {
+  overflow: hidden;
+}
+
+/* Ensure containers don't cause overflow */
+.container, .container-fluid {
+    max-width: 100%;
+    padding-right: 15px;
+    padding-left: 15px;
+    margin-right: auto;
+    margin-left: auto;
+}
+
+/* Body background for subtle texture */
+body {
+    background-color: #f8f9fa;
+    background-image: linear-gradient(0deg, rgba(255,255,255,0.05) 1px, transparent 1px),
+                      linear-gradient(90deg, rgba(255,255,255,0.05) 1px, transparent 1px);
+    background-size: 20px 20px;
+}
+
+.navbar {
+    min-height: 50px !important;
+}
+.nav-link {
+    font-size: 0.9rem !important;
+}
+
+/* Hero Section Styling */
+.hero {
+    background: linear-gradient(135deg, #000000, #1a53a8);
+    color: white;
+    height: 100vh;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+}
+
+.hero .hero-content {
+    margin-top: 60px;
+}
+
+.hero-image {
+  max-width: 100%;
+  width: auto;
+  height: 91vh;
+  position: relative;
+  object-fit: contain;
+  animation: float 3s ease-in-out infinite;
+  left: 0;
+}
+
+/* Ensure the hero section clips overflow */
+.hero {
+    overflow: hidden;
+}
+
+/* Responsive fix */
+@media (max-width: 768px) {
+  .hero-image {
+    max-width: 100%;
+    height: auto;
+    left: 0;
+    margin-left: 0;
+  }
+}
+
+@keyframes float {
+    0%, 100% { transform: translateY(0); }
+    50% { transform: translateY(-10px); }
+}
+
+/* About Card & Feature Box Styling */
+.about-card, .feature-box {
+    background: linear-gradient(145deg, #ffffff, #f0f0f0);
+    box-shadow: 0 4px 8px rgba(0,0,0,0.05);
+    border-radius: 0.5rem;
+    transition: all 0.3s ease-in-out;
+    padding: 1.5rem;
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+}
+
+.about-card:hover, .feature-box:hover {
+    transform: translateY(-5px) scale(1.02);
+    box-shadow: 0 10px 20px rgba(0,0,0,0.1);
+}
+
+.counter {
+    font-size: 2.5rem;
+    font-weight: bold;
+}
+
+/* Testimonial Styles */
+.testimonial-img {
+    width: 100px;
+    height: 100px;
+    border-radius: 50%;
+    object-fit: cover;
+    margin: 0 auto 15px;
+    border: 3px solid #87b7ff;
+    box-shadow: 0 4px 8px rgba(0,0,0,0.1);
+}
+.star-rating {
+    font-size: 1.2rem;
+}
+
+/* FAQ Styles */
+#faqSearch {
+    border-radius: 0.25rem 0 0 0.25rem;
+}
+.accordion-item {
+    margin-bottom: 0.5rem;
+}
+.accordion-button:not(.collapsed) {
+    background-color: rgba(13, 110, 253, 0.1);
+    color: #0d6efd;
+}
+
+/* Stats Section */
+.stat-icon {
+    font-size: 2.5rem;
+    margin-right: 15px;
+}
+
+/* ===== Modern Footer ===== */
+footer {
+    padding-top: 1rem;
+    padding-bottom: 1rem;
+    color: white;
+    border-top: 1px solid rgba(255, 255, 255, 0.1);
+}
+
+footer h5 {
+    font-weight: 600;
+    margin-bottom: 1.25rem;
+    position: relative;
+    display: inline-block;
+}
+
+footer h5::after {
+    content: '';
+    position: absolute;
+    left: 0;
+    bottom: -8px;
+    width: 50px;
+    height: 2px;
+    background: #0d6efd; /* Bootstrap primary blue */
+}
+
+footer ul li {
+    margin-bottom: 0.75rem;
+}
+
+footer ul li a {
+    color: #adb5bd !important;
+    text-decoration: none;
+    transition: all 0.3s ease;
+    display: inline-block;
+}
+
+footer ul li a:hover {
+    color: white !important;
+    transform: translateX(5px);
+}
+
+.social-icons a {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 36px;
+    height: 36px;
+    background: rgba(255, 255, 255, 0.1);
+    border-radius: 50%;
+    margin-right: 10px;
+    transition: all 0.3s ease;
+}
+
+.social-icons a:hover {
+    background: #f8f8f8;
+    transform: translateY(-3px);
+}
+
+.copyright {
+    border-top: 1px solid rgba(255, 255, 255, 0.1);
+    padding-top: 0.5rem;
+    margin-top: 1rem;
+    text-align: center;
+    color: #6c757d;
+    font-size: 0.9rem;
+}
+
+/* Responsive adjustments */
+@media (max-width: 768px) {
+    footer {
+        text-align: center;
+    }
+    
+    footer h5::after {
+        left: 50%;
+        transform: translateX(-50%);
+    }
+    
+    footer ul li a:hover {
+        transform: none;
+    }
+}
+
+
+
+.blog-icon {
+  font-size: 3.5rem;
+  margin-bottom: 1rem;
+  transition: transform 0.3s ease;
+}
+
+.blog-card:hover .blog-icon {
+  transform: scale(1.2) rotate(1deg);
+}
+
+.blog-card {
+  border: none;
+  border-radius: 1rem;
+  box-shadow: 0 4px 15px rgba(0,0,0,0.1);
+  transition: all 0.3s ease-in-out;
+}
+
+.blog-card:hover {
+  transform: translateY(-5px);
+  box-shadow: 0 10px 25px rgba(0,0,0,0.15);
+}
+
+.blog-card .card-title {
+  min-height: 60px;
+}
+
+body {
+  margin-bottom: 0 !important;
+  padding-bottom: 0 !important;
+}
+
+
