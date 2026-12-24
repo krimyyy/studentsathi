@@ -6,6 +6,7 @@
  * hole, so only student accounts can be created here; admins add faculty.)
  */
 require_once __DIR__ . '/includes/auth.php';
+require_once __DIR__ . '/includes/layout.php';
 
 if (current_user_id()) {
     redirect(HOME_PAGE[current_role()]);
@@ -58,6 +59,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $conn->rollback();
             throw $ex;
         }
+        q('INSERT INTO activity_log (activity, user_type, user_id, ip) VALUES (?, "Student", ?, ?)',
+          ['Registered a new student account', $userId, $_SERVER['REMOTE_ADDR'] ?? '']);
+        notify_admins('new_students', 'system', 'New student registered', $form['full_name'] . ' joined ' . $course['course_name'] . '.',
+            'admin_mstudents.php?q=' . urlencode($form['email']));
         redirect('login.php?registered=1');
     }
 }
@@ -66,101 +71,100 @@ $institutes = rows('SELECT institute_id, name FROM institutes ORDER BY name');
 $courses    = rows('SELECT course_id, course_name, institute_id FROM courses ORDER BY course_name');
 ?>
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-bs-theme="dark">
 <head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
-  <title>Student Registration | StudentSathi</title>
-  <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet" />
-  <link href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.10.5/font/bootstrap-icons.css" rel="stylesheet" />
-  <link href="assets/css/auth.css" rel="stylesheet" />
+  <?= head_assets('Create a student account') ?>
 </head>
-<body class="auth-page">
-
-<a href="home.html" class="top-logo">
-  <img src="logo.png" alt="StudentSathi Logo">
-  <span>StudentSathi</span>
-</a>
-
-<div class="login-container">
-  <div class="login-card">
-    <div class="login-image"></div>
-    <div class="login-form">
-      <h3 class="login-heading">Student Registration</h3>
+<body>
+<div class="auth">
+  <aside class="auth-side">
+    <a class="sb-brand p-0" href="home.html" style="height:auto"><?= brand_mark() ?><span class="brand-name">StudentSathi</span></a>
+    <div>
+      <h2>One portal for the admin office, the faculty room and every student.</h2>
+      <p class="lead">Attendance, assignments, marks and messages in one place, with each person seeing only what belongs to them.</p>
+      <ul class="auth-points">
+        <li><i class="bi bi-shield-lock"></i><span><b>Role-based access</b>Every page and every JSON endpoint checks who is asking.</span></li>
+        <li><i class="bi bi-calendar-check"></i><span><b>Attendance in seconds</b>A keyboard-friendly sheet marks a whole class quickly.</span></li>
+        <li><i class="bi bi-graph-up"></i><span><b>Early warning</b>Low attendance and low scores are flagged before the term ends.</span></li>
+      </ul>
+    </div>
+    <p class="small text-3 mb-0">Built with HTML, CSS, JavaScript, Bootstrap, PHP and MySQL.</p>
+  </aside>
+  <main class="auth-main">
+    <div class="auth-top">
+      <a class="sb-brand p-0 mobile-brand" href="home.html" style="height:auto"><?= brand_mark() ?><span class="brand-name">StudentSathi</span></a>
+      <a class="back-link mb-0 d-none d-md-inline-flex" href="home.html"><i class="bi bi-arrow-left"></i> Back to home</a>
+      <button type="button" class="icon-btn theme-toggle ms-auto" aria-label="Switch theme"><i class="bi bi-sun"></i><i class="bi bi-moon-stars"></i></button>
+    </div>
+    <div class="auth-box" style="max-width:460px">
+      <h1>Create a student account</h1>
+      <p>Pick your institute and main course. You can be enrolled in more courses later.</p>
 
       <?php if ($errors): ?>
-        <div class="alert alert-danger py-2" role="alert">
-          <ul class="mb-0 ps-3"><?php foreach ($errors as $err) echo '<li>' . e($err) . '</li>'; ?></ul>
+        <div class="alert alert-danger" role="alert"><i class="bi bi-exclamation-octagon"></i>
+          <ul><?php foreach ($errors as $err) echo '<li>' . e($err) . '</li>'; ?></ul>
         </div>
       <?php endif; ?>
 
       <form method="POST" action="register.php" novalidate>
         <?= csrf_field() ?>
-        <div class="form-group">
-          <i class="bi bi-person-fill"></i>
-          <input type="text" class="form-control" name="full_name" placeholder="Full Name" maxlength="100" value="<?= e($form['full_name']) ?>" required>
+        <div class="mb-3"><label class="form-label" for="full_name">Full name</label>
+          <input type="text" class="form-control" id="full_name" name="full_name" maxlength="100" value="<?= e($form['full_name']) ?>" autocomplete="name" required></div>
+        <div class="row g-3 mb-3">
+          <div class="col-sm-7"><label class="form-label" for="email">Email</label>
+            <input type="email" class="form-control" id="email" name="email" maxlength="100" value="<?= e($form['email']) ?>" autocomplete="email" required></div>
+          <div class="col-sm-5"><label class="form-label" for="phone">Phone (10 digits)</label>
+            <input type="tel" class="form-control" id="phone" name="phone" maxlength="10" inputmode="numeric" value="<?= e($form['phone']) ?>" autocomplete="tel-national" required></div>
         </div>
-        <div class="form-group">
-          <i class="bi bi-envelope-fill"></i>
-          <input type="email" class="form-control" name="email" placeholder="Email Address" maxlength="100" value="<?= e($form['email']) ?>" required>
-        </div>
-        <div class="form-group">
-          <i class="bi bi-telephone-fill"></i>
-          <input type="tel" class="form-control" name="phone" placeholder="Phone Number (10 digits)" maxlength="10" value="<?= e($form['phone']) ?>" required>
-        </div>
-        <div class="form-group">
-          <i class="bi bi-bank"></i>
+        <div class="mb-3"><label class="form-label" for="institute">Institute</label>
           <select class="form-select" name="institute_id" id="institute" required>
-            <option value="">Select Institute</option>
+            <option value="">Select an institute</option>
             <?php foreach ($institutes as $i): ?>
               <option value="<?= (int) $i['institute_id'] ?>" <?= $form['institute_id'] == $i['institute_id'] ? 'selected' : '' ?>><?= e($i['name']) ?></option>
             <?php endforeach; ?>
-          </select>
-        </div>
-        <div class="form-group">
-          <i class="bi bi-book"></i>
+          </select></div>
+        <div class="mb-3"><label class="form-label" for="course">Course</label>
           <select class="form-select" name="course_id" id="course" required>
-            <option value="">Select Course</option>
+            <option value="">Select a course</option>
             <?php foreach ($courses as $c): ?>
               <option value="<?= (int) $c['course_id'] ?>" data-institute="<?= (int) $c['institute_id'] ?>" <?= $form['course_id'] == $c['course_id'] ? 'selected' : '' ?>><?= e($c['course_name']) ?></option>
             <?php endforeach; ?>
-          </select>
+          </select></div>
+        <div class="mb-3"><label class="form-label" for="password">Password</label>
+          <div class="input-icon"><i class="bi bi-lock"></i>
+            <input type="password" class="form-control" id="password" name="password" minlength="8" autocomplete="new-password" data-strength="#pw-meter" required>
+            <button type="button" class="icon-btn peek" aria-label="Show password" aria-pressed="false"><i class="bi bi-eye"></i></button></div>
+          <div id="pw-meter">
+            <div class="strength" data-score="0"><i></i><i></i><i></i><i></i></div>
+            <ul class="rules"><li data-rule="len">At least 8 characters</li><li data-rule="letter">A letter</li><li data-rule="digit">A number</li></ul>
+          </div>
         </div>
-        <div class="form-group">
-          <i class="bi bi-lock-fill"></i>
-          <input type="password" class="form-control" name="password" placeholder="Password" minlength="8" required>
-        </div>
-        <p class="hint">At least 8 characters, with a letter and a number.</p>
-        <div class="form-group">
-          <i class="bi bi-lock-fill"></i>
-          <input type="password" class="form-control" name="confirm_password" placeholder="Confirm Password" required>
-        </div>
-
-        <div class="d-grid mb-2">
-          <button type="submit" class="btn btn-custom">Register</button>
-        </div>
-        <div class="text-center">
-          <small class="text-muted">Already have an account? <a href="login.php" class="text-blue">Login here</a></small>
-        </div>
+        <div class="mb-4"><label class="form-label" for="confirm_password">Confirm password</label>
+          <input type="password" class="form-control" id="confirm_password" name="confirm_password" autocomplete="new-password" required></div>
+        <button type="submit" class="btn btn-primary btn-lg w-100">Create account</button>
       </form>
+      <p class="text-2 small mt-4 mb-0">Already have an account? <a href="login.php">Sign in</a></p>
     </div>
-  </div>
+  </main>
 </div>
-
+<script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/js/bootstrap.bundle.min.js"></script>
+<script src="assets/js/app.js"></script>
 <script>
 // Show only the courses offered by the selected institute.
-const institute = document.getElementById('institute');
-const course = document.getElementById('course');
-function filterCourses() {
-  for (const option of course.options) {
-    if (!option.value) continue;
-    const match = option.dataset.institute === institute.value;
-    option.hidden = !match;
-    if (!match && option.selected) course.value = '';
+(function () {
+  var institute = document.getElementById('institute'), course = document.getElementById('course');
+  function filterCourses() {
+    Array.prototype.forEach.call(course.options, function (option) {
+      if (!option.value) { return; }
+      var match = option.dataset.institute === institute.value;
+      option.hidden = !match;
+      option.disabled = !match;
+      if (!match && option.selected) { course.value = ''; }
+    });
   }
-}
-institute.addEventListener('change', filterCourses);
-filterCourses();
+  institute.addEventListener('change', filterCourses);
+  filterCourses();
+})();
 </script>
 </body>
 </html>

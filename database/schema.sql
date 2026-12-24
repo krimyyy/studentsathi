@@ -1,4 +1,4 @@
--- StudentSathi : database schema (2026 upgrade)
+-- StudentSathi : database schema (2026, next-level version)
 -- Loaded by database/setup.php, or import in phpMyAdmin into a database named studentsathi.
 --
 -- Changes from the 2025 schema:
@@ -6,10 +6,13 @@
 --   * every student now has a login account (student.user_id)
 --   * attendance, assignments and submissions have unique keys and marks
 --   * login_attempts and activity_log added for security auditing
+--   * courses carry a short code and a weekly timetable (days, time, room)
+--   * submissions can carry one attached file (stored under a random name)
+--   * notifications table backs the notification centre
 
 SET NAMES utf8mb4;
 SET FOREIGN_KEY_CHECKS = 0;
-DROP TABLE IF EXISTS activity_log, login_attempts, messages, submissions, assignments, attendance,
+DROP TABLE IF EXISTS notifications, activity_log, login_attempts, messages, submissions, assignments, attendance,
                      student_courses, faculty_courses, student, faculty, courses, institutes, users;
 SET FOREIGN_KEY_CHECKS = 1;
 
@@ -39,7 +42,12 @@ CREATE TABLE courses (
   course_id    INT AUTO_INCREMENT PRIMARY KEY,
   institute_id INT NULL,
   course_name  VARCHAR(150) NOT NULL,
+  code         VARCHAR(12) NULL,                 -- short code shown in tables, e.g. WP301
   description  TEXT NULL,
+  days         VARCHAR(20) NULL,                 -- weekdays the class meets, 1 = Monday: "1,3,5"
+  start_time   TIME NULL,
+  end_time     TIME NULL,
+  room         VARCHAR(30) NULL,
   CONSTRAINT fk_course_institute FOREIGN KEY (institute_id) REFERENCES institutes(institute_id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
@@ -121,6 +129,8 @@ CREATE TABLE submissions (
   assignment_id   INT NOT NULL,
   student_id      INT NOT NULL,
   answer_text     TEXT NULL,
+  file_path       VARCHAR(255) NULL,              -- random name inside uploads/submissions (never served directly)
+  file_name       VARCHAR(255) NULL,              -- original name, shown to the user
   submission_date DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   marks           SMALLINT NULL,                  -- NULL until graded
   remarks         VARCHAR(500) NULL,
@@ -146,6 +156,20 @@ CREATE TABLE messages (
   INDEX idx_msg_receiver (receiver_type, receiver_id, created_at)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
+-- Notification centre: one row per person per event (new assignment, grade posted, low attendance, message)
+CREATE TABLE notifications (
+  notification_id INT AUTO_INCREMENT PRIMARY KEY,
+  user_id    INT NOT NULL,
+  type       ENUM('assignment','grade','attendance','message','submission','system') NOT NULL DEFAULT 'system',
+  title      VARCHAR(160) NOT NULL,
+  body       VARCHAR(400) NULL,
+  link       VARCHAR(255) NULL,
+  is_read    TINYINT(1) NOT NULL DEFAULT 0,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  INDEX idx_notif_user (user_id, is_read, created_at),
+  CONSTRAINT fk_notif_user FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
 -- Security
 CREATE TABLE login_attempts (
   attempt_id   INT AUTO_INCREMENT PRIMARY KEY,
@@ -162,5 +186,6 @@ CREATE TABLE activity_log (
   user_id   INT NULL,
   ip        VARCHAR(45) NOT NULL DEFAULT '',
   timestamp DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-  INDEX idx_log_time (timestamp)
+  INDEX idx_log_time (timestamp),
+  INDEX idx_log_type (user_type, timestamp)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;

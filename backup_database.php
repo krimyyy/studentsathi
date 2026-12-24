@@ -1,75 +1,42 @@
 <?php
+/**
+ * Database backup as one CSV file, streamed straight to the admin's browser (nothing is left on the server).
+ * Admin only, and only as a POST with a CSRF token. Password hashes, sign-in attempts and personal
+ * notification lists are left out. Table names come from a fixed list.
+ */
 require_once __DIR__ . '/includes/auth.php';
 require_role('admin');
 require_permission('backup.download');
+
+if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
+    redirect('admin_settings.php#backup');
+}
 log_activity('Downloaded a database backup');
 
-// Set headers for CSV download
-$filename = "sms_backup_" . date('Y-m-d_H-i-s') . ".csv";
+$tables = ['users', 'institutes', 'courses', 'faculty', 'student', 'faculty_courses', 'student_courses', 'attendance', 'assignments', 'submissions', 'messages', 'activity_log'];
 header('Content-Type: text/csv; charset=utf-8');
-header('Content-Disposition: attachment; filename=' . $filename);
+header('Content-Disposition: attachment; filename="studentsathi_backup_' . date('Y-m-d_H-i') . '.csv"');
+header('X-Content-Type-Options: nosniff');
+header('Cache-Control: no-store');
 
-// Create output stream
-$output = fopen('php://output', 'w');
+$out = fopen('php://output', 'w');
+fwrite($out, "\xEF\xBB\xBF");
+$safe = fn($cell) => preg_match('/^[=+\-@\t\r]/', (string) $cell) ? "'" . $cell : $cell;      // no spreadsheet formulas
 
-// Add BOM for UTF-8 (helps with Excel)
-fprintf($output, chr(0xEF).chr(0xBB).chr(0xBF));
-
-// Get all tables in the database
-$tables_query = "SHOW TABLES";
-$tables_result = $conn->query($tables_query);
-
-if ($tables_result) {
-    while ($table_row = $tables_result->fetch_array()) {
-        $table_name = $table_row[0];
-        
-        // Add table name as header
-        fputcsv($output, ["=== TABLE: $table_name ==="]);
-        fputcsv($output, []); // Empty line
-        
-        // Get table data
-        // Password hashes and security tables are never exported.
-        if (in_array($table_name, ['login_attempts'], true)) {
-            continue;
+fputcsv($out, ['StudentSathi backup', date('Y-m-d H:i:s'), 'database ' . DB_NAME, 'made by user #' . current_user_id()]);
+fputcsv($out, []);
+foreach ($tables as $table) {
+    $result = $conn->query($table === 'users'
+        ? 'SELECT user_id, full_name, email, role, must_change_password, last_login, created_at FROM users'
+        : "SELECT * FROM `$table`");
+    fputcsv($out, ["=== TABLE: $table ===", $result ? $result->num_rows . ' rows' : 'not found']);
+    if ($result && $result->num_rows > 0) {
+        fputcsv($out, array_map(fn($f) => $f->name, $result->fetch_fields()));
+        while ($row = $result->fetch_row()) {
+            fputcsv($out, array_map($safe, $row));
         }
-        $data_query = $table_name === 'users'
-            ? "SELECT user_id, full_name, email, role, last_login, created_at FROM users"
-            : "SELECT * FROM `$table_name`";
-        $data_result = $conn->query($data_query);
-        
-        if ($data_result && $data_result->num_rows > 0) {
-            // Get column names
-            $fields = $data_result->fetch_fields();
-            $headers = [];
-            foreach ($fields as $field) {
-                $headers[] = $field->name;
-            }
-            
-            // Write column headers
-            fputcsv($output, $headers);
-            
-            // Write data rows
-            while ($row = $data_result->fetch_assoc()) {
-                fputcsv($output, $row);
-            }
-        } else {
-            fputcsv($output, ["No data in this table"]);
-        }
-        
-        // Add empty lines between tables
-        fputcsv($output, []);
-        fputcsv($output, []);
     }
+    fputcsv($out, []);
 }
-
-// Add backup info at the end
-fputcsv($output, []);
-fputcsv($output, ["=== BACKUP INFORMATION ==="]);
-fputcsv($output, ["Backup Date", date('Y-m-d H:i:s')]);
-fputcsv($output, ["Database", DB_NAME]);
-fputcsv($output, ["Backed up by", "Admin ID: " . current_user_id()]);
-
-fclose($output);
-$conn->close();
-exit();
-?>
+fclose($out);
+exit;

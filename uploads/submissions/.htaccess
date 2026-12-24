@@ -1,0 +1,2 @@
+# Assignment attachments are never served directly. download.php checks who is asking first.
+Require all denied

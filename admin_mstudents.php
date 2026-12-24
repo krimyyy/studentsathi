@@ -1,646 +1,315 @@
 <?php
+// Admin: students. The table is loaded from api/students.php (search, filters, sort and paging in SQL).
+// Also here: add, edit, delete, CSV export of the current view, and bulk CSV import with a validation report.
 require_once __DIR__ . '/includes/auth.php';
-require_role('admin');          // only signed-in admins can open this page
+require_once __DIR__ . '/includes/layout.php';
+require_once __DIR__ . '/includes/data.php';
+require_role('admin');
+require_permission('students.manage');
 
-// Handle flash messages
-$flash = '';
-if (isset($_SESSION['flash'])) { 
-    $flash = $_SESSION['flash']; 
-    unset($_SESSION['flash']); 
-}
+const IMPORT_MAX_ROWS = 300;
 
-// Handle POST actions
-if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
-    $action = $_POST['action'];
-    
-    // Add Student
-    if ($action === 'add_student') {
-        $name = trim($_POST['studentName'] ?? '');
-        $email = trim($_POST['studentEmail'] ?? '');
-        $phone = trim($_POST['studentPhone'] ?? '');
-        $institute_id = !empty($_POST['studentInstitute']) ? intval($_POST['studentInstitute']) : null;
-        $course_id = !empty($_POST['studentCourse']) ? intval($_POST['studentCourse']) : null;
-        
-        if ($name && $email && $institute_id) {
-            // Get course name from course_id
-            $course_name = '';
-            if ($course_id) {
-                $course_res = $conn->query("SELECT course_name FROM courses WHERE course_id = $course_id");
-                if ($course_res && $course_res->num_rows > 0) {
-                    $course_name = $course_res->fetch_assoc()['course_name'];
-                }
-            }
-            
-            // Every student gets a login account with a one-time temporary password.
-            [$new_user_id, $temp_password] = create_login($name, $email, 'student');
-            $stmt = $conn->prepare("INSERT INTO student (user_id, full_name, email, phone, institute_id, course) VALUES (?, ?, ?, ?, ?, ?)");
-            $stmt->bind_param('isssis', $new_user_id, $name, $email, $phone, $institute_id, $course_name);
-            if ($stmt->execute()) {
-                // Enrol the student in the selected course so attendance and assignments work straight away.
-                $new_student_id = $conn->insert_id;
-                q('UPDATE student SET enrollment_no = ? WHERE student_id = ?', [sprintf('SS%s%03d', date('Y'), $new_student_id), $new_student_id]);
-                if ($course_id) {
-                    q('INSERT IGNORE INTO student_courses (student_id, course_id) VALUES (?, ?)', [$new_student_id, $course_id]);
-                }
+if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    $do = post('do');
+
+    if ($do === 'create' || $do === 'update') {
+        $sid = (int) post('student_id');
+        $name = post('name', 100);
+        $email = strtolower(post('email', 100));
+        $phone = post('phone', 15);
+        $instituteId = (int) post('institute_id');
+        $courseId = (int) post('course_id');
+        $bad = student_problems($name, $email, $phone);
+        if (!scalar('SELECT 1 FROM institutes WHERE institute_id = ?', [$instituteId])) $bad[] = 'Choose an institute.';
+        $course = $courseId ? one('SELECT course_id, course_name FROM courses WHERE course_id = ? AND institute_id = ?', [$courseId, $instituteId]) : null;
+        if ($courseId && !$course) $bad[] = 'That course does not belong to the chosen institute.';
+
+        if ($do === 'create') {
+            if (!$bad && scalar('SELECT 1 FROM users WHERE email = ?', [$email])) $bad[] = 'An account with this email already exists.';
+            if ($bad) {
+                flash(implode(' ', $bad), 'error');
+            } else {
+                $conn->begin_transaction();
+                [$newId, $temp] = create_student($name, $email, $phone, $instituteId, $course);
+                $conn->commit();
                 log_activity('Added student ' . $name);
-                $_SESSION['flash'] = 'Student added. Email: ' . $email . ' | Temporary password (shown once): ' . $temp_password;
-            } else {
-                $_SESSION['flash'] = 'Error: ' . $stmt->error;
+                flash("Student added. Sign-in email: $email. Give them this temporary password; it is shown only once.", 'success', $temp);
             }
-            $stmt->close();
-            header('Location: admin_mstudents.php');
-            exit;
         } else {
-            $_SESSION['flash'] = 'Please fill all required fields';
-        }
-    }
-    
-    // Update Student
-    if ($action === 'update_student') {
-        $sid = intval($_POST['editStudentId'] ?? 0);
-        $name = trim($_POST['editStudentName'] ?? '');
-        $email = trim($_POST['editStudentEmail'] ?? '');
-        $phone = trim($_POST['editStudentPhone'] ?? '');
-        $institute_id = !empty($_POST['editStudentInstitute']) ? intval($_POST['editStudentInstitute']) : null;
-        $course_id = !empty($_POST['editStudentCourse']) ? intval($_POST['editStudentCourse']) : null;
-        
-        if ($sid && $name && $email && $institute_id) {
-            // Get course name from course_id
-            $course_name = '';
-            if ($course_id) {
-                $course_res = $conn->query("SELECT course_name FROM courses WHERE course_id = $course_id");
-                if ($course_res && $course_res->num_rows > 0) {
-                    $course_name = $course_res->fetch_assoc()['course_name'];
+            $current = one('SELECT student_id, user_id, email FROM student WHERE student_id = ?', [$sid]);
+            if (!$current) $bad[] = 'Student not found.';
+            if (!$bad && $email !== strtolower((string) $current['email']) && scalar('SELECT 1 FROM users WHERE email = ? AND user_id <> ?', [$email, (int) $current['user_id']])) {
+                $bad[] = 'Another account already uses this email.';
+            }
+            if ($bad) {
+                flash(implode(' ', $bad), 'error');
+            } else {
+                $conn->begin_transaction();
+                q('UPDATE student SET full_name = ?, email = ?, phone = ?, institute_id = ?, course = ? WHERE student_id = ?',
+                  [$name, $email, $phone, $instituteId, $course['course_name'] ?? '', $sid]);
+                if ($current['user_id']) {          // keep the login in step with the profile
+                    q('UPDATE users SET full_name = ?, email = ? WHERE user_id = ?', [$name, $email, (int) $current['user_id']]);
                 }
+                if ($course) {
+                    q('INSERT IGNORE INTO student_courses (student_id, course_id) VALUES (?, ?)', [$sid, (int) $course['course_id']]);
+                }
+                $conn->commit();
+                log_activity('Edited student ' . $name);
+                flash('Student updated.');
             }
-            
-            $stmt = $conn->prepare("UPDATE student SET full_name=?, email=?, phone=?, institute_id=?, course=? WHERE student_id=?");
-            $stmt->bind_param('sssisi', $name, $email, $phone, $institute_id, $course_name, $sid);
-            if ($stmt->execute()) {
-                $_SESSION['flash'] = 'Student updated successfully!';
-            } else {
-                $_SESSION['flash'] = 'Error: ' . $stmt->error;
-            }
-            $stmt->close();
-            header('Location: admin_mstudents.php');
-            exit;
-        } else {
-            $_SESSION['flash'] = 'Please fill all required fields';
         }
+        redirect('admin_mstudents.php');
     }
-    
-    // Delete Student
-    if ($action === 'delete_student') {
-        $sid = intval($_POST['student_id'] ?? 0);
-        if ($sid) {
-            // Remove the login account too, so a deleted student can no longer sign in.
-            q('DELETE u FROM users u JOIN student s ON s.user_id = u.user_id WHERE s.student_id = ?', [$sid]);
-            log_activity('Deleted student #' . $sid);
-            $stmt = $conn->prepare("DELETE FROM student WHERE student_id=?");
-            $stmt->bind_param('i', $sid);
-            if ($stmt->execute()) {
-                $_SESSION['flash'] = 'Student deleted successfully';
-            } else {
-                $_SESSION['flash'] = 'Error: ' . $stmt->error;
+
+    if ($do === 'delete') {
+        $s = one('SELECT student_id, user_id, full_name FROM student WHERE student_id = ?', [(int) post('student_id')]);
+        if ($s) {
+            foreach (rows('SELECT file_path FROM submissions WHERE student_id = ? AND file_path IS NOT NULL', [(int) $s['student_id']]) as $f) {
+                delete_attachment($f['file_path']);
             }
-            $stmt->close();
-            header('Location: admin_mstudents.php');
-            exit;
+            $conn->begin_transaction();
+            q('DELETE FROM student WHERE student_id = ?', [(int) $s['student_id']]);
+            if ($s['user_id']) {                    // the login goes too, so a deleted student cannot sign in
+                q('DELETE FROM users WHERE user_id = ? AND role = "student"', [(int) $s['user_id']]);
+            }
+            $conn->commit();
+            log_activity('Deleted student ' . $s['full_name']);
+            flash('Student deleted, together with their login, attendance and submissions.');
         }
+        redirect('admin_mstudents.php');
+    }
+
+    if ($do === 'reset_password') {
+        $s = one('SELECT s.full_name, s.user_id, u.email FROM student s JOIN users u ON u.user_id = s.user_id WHERE s.student_id = ?', [(int) post('student_id')]);
+        if ($s) {
+            $temp = rtrim(strtr(base64_encode(random_bytes(7)), '+/', 'xy'), '=');
+            q('UPDATE users SET password = ?, must_change_password = 1 WHERE user_id = ?', [password_hash($temp, PASSWORD_DEFAULT), (int) $s['user_id']]);
+            q('DELETE FROM login_attempts WHERE email = ?', [$s['email']]);
+            log_activity('Reset the password of student ' . $s['full_name']);
+            flash("New temporary password for {$s['full_name']}. It is shown only once and must be changed at the next sign-in.", 'success', $temp);
+        }
+        redirect('admin_mstudents.php');
+    }
+
+    // ------------------------------------------------------------ CSV import, step 1: read and check every line
+    if ($do === 'import_preview') {
+        require_permission('students.import');
+        $file = $_FILES['csv'] ?? [];
+        $problem = '';
+        if (($file['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK)                 $problem = 'Choose a CSV file to upload.';
+        elseif ($file['size'] > 512 * 1024)                                          $problem = 'The file is larger than 512 KB.';
+        elseif (strtolower(pathinfo($file['name'], PATHINFO_EXTENSION)) !== 'csv')   $problem = 'Only .csv files are accepted.';
+        elseif (!is_uploaded_file($file['tmp_name']))                                $problem = 'Upload failed. Try again.';
+        if ($problem) {
+            flash($problem, 'error');
+            redirect('admin_mstudents.php?import=1');
+        }
+
+        $handle = fopen($file['tmp_name'], 'r');
+        $head = fgetcsv($handle) ?: [];
+        $head = array_map(fn($h) => strtolower(trim(preg_replace('/^\xEF\xBB\xBF/', '', (string) $h))), $head);
+        $col = array_flip($head);
+        if (!isset($col['name'], $col['email'], $col['institute'])) {
+            fclose($handle);
+            flash('The first line must name the columns: name, email, phone, institute, course.', 'error');
+            redirect('admin_mstudents.php?import=1');
+        }
+
+        $institutes = [];
+        foreach (rows('SELECT institute_id, name FROM institutes') as $i) { $institutes[strtolower($i['name'])] = (int) $i['institute_id']; }
+        $courses = [];
+        foreach (rows('SELECT course_id, institute_id, course_name, code FROM courses') as $c) {
+            $courses[(int) $c['institute_id']][strtolower($c['course_name'])] = $c;
+            if ($c['code']) { $courses[(int) $c['institute_id']][strtolower($c['code'])] = $c; }
+        }
+
+        $parsed = [];
+        $seen = [];
+        $line = 1;
+        while (($cells = fgetcsv($handle)) !== false && count($parsed) < IMPORT_MAX_ROWS) {
+            $line++;
+            if ($cells === [null] || trim(implode('', $cells)) === '') continue;      // blank line
+            $get = fn(string $k, int $max) => mb_substr(trim((string) ($cells[$col[$k] ?? -1] ?? '')), 0, $max);
+            $r = ['line' => $line, 'name' => $get('name', 120), 'email' => strtolower($get('email', 120)), 'phone' => preg_replace('/[\s\-]/', '', $get('phone', 20)),
+                  'institute' => $get('institute', 150), 'course' => $get('course', 150), 'institute_id' => 0, 'course_id' => 0];
+            $errors = student_problems($r['name'], $r['email'], $r['phone']);
+            $r['institute_id'] = $institutes[strtolower($r['institute'])] ?? 0;
+            if (!$r['institute_id']) {
+                $errors[] = 'Institute not found.';
+            } elseif ($r['course'] !== '') {
+                $match = $courses[$r['institute_id']][strtolower($r['course'])] ?? null;
+                if ($match) { $r['course_id'] = (int) $match['course_id']; $r['course'] = $match['course_name']; }
+                else        { $errors[] = 'Course not found in that institute.'; }
+            }
+            if (isset($seen[$r['email']]))                                             $errors[] = 'Same email as line ' . $seen[$r['email']] . '.';
+            elseif ($r['email'] && scalar('SELECT 1 FROM users WHERE email = ?', [$r['email']])) $errors[] = 'An account with this email already exists.';
+            $seen[$r['email']] = $seen[$r['email']] ?? $line;
+            $r['errors'] = $errors;
+            $parsed[] = $r;
+        }
+        $more = fgetcsv($handle) !== false;
+        fclose($handle);
+        if (!$parsed) {
+            flash('The file has a header but no student lines.', 'error');
+            redirect('admin_mstudents.php?import=1');
+        }
+        $_SESSION['import'] = ['file' => mb_substr(basename($file['name']), 0, 80), 'rows' => $parsed, 'truncated' => $more];
+        redirect('admin_mstudents.php?import=review');
+    }
+
+    // ------------------------------------------------------------ CSV import, step 2: create the valid lines
+    if ($do === 'import_commit') {
+        require_permission('students.import');
+        $created = [];
+        $conn->begin_transaction();
+        foreach ($_SESSION['import']['rows'] ?? [] as $r) {
+            if ($r['errors'] || scalar('SELECT 1 FROM users WHERE email = ?', [$r['email']])) continue;
+            $course = $r['course_id'] ? ['course_id' => $r['course_id'], 'course_name' => $r['course']] : null;
+            [$sid, $temp] = create_student($r['name'], $r['email'], $r['phone'], $r['institute_id'], $course);
+            $created[] = [sprintf('SS%s%03d', date('Y'), $sid), $r['name'], $r['email'], $temp];
+        }
+        $conn->commit();
+        unset($_SESSION['import']);
+        $_SESSION['import_created'] = $created;
+        log_activity('Imported ' . count($created) . ' students from CSV');
+        flash(count($created) . ' students imported.');
+        redirect('admin_mstudents.php?import=done');
+    }
+
+    if ($do === 'import_cancel') {
+        unset($_SESSION['import']);
+        redirect('admin_mstudents.php');
     }
 }
 
-// Fetch institutes and courses for dropdowns
-$institutes = $conn->query("SELECT institute_id, name FROM institutes ORDER BY name");
-if (!$institutes) {
-    die("Error fetching institutes: " . $conn->error);
+$institutes = rows('SELECT institute_id, name FROM institutes ORDER BY name');
+$courses = rows('SELECT course_id, course_name, code, institute_id FROM courses ORDER BY course_name');
+$total = (int) scalar('SELECT COUNT(*) FROM student');
+$review = ($_GET['import'] ?? '') === 'review' ? ($_SESSION['import'] ?? null) : null;
+$done = ($_GET['import'] ?? '') === 'done' && !empty($_SESSION['import_created']);
+
+function institute_options(array $institutes): string
+{
+    $html = '<option value="">Choose an institute</option>';
+    foreach ($institutes as $i) { $html .= '<option value="' . (int) $i['institute_id'] . '">' . e($i['name']) . '</option>'; }
+    return $html;
 }
-$courses_list = $conn->query("SELECT course_id, course_name FROM courses ORDER BY course_name");
-if (!$courses_list) {
-    die("Error fetching courses: " . $conn->error);
+function course_options(array $courses): string
+{
+    $html = '<option value="">No course yet</option>';
+    foreach ($courses as $c) { $html .= '<option value="' . (int) $c['course_id'] . '" data-institute="' . (int) $c['institute_id'] . '">' . e($c['course_name']) . '</option>'; }
+    return $html;
 }
 
-// Fetch students with institute info and course_id
-$students = $conn->query(
-  "SELECT s.student_id, s.full_name, s.email, s.phone, s.institute_id, i.name AS institute_name, s.course,
-          c.course_id
-   FROM student s
-   LEFT JOIN institutes i ON s.institute_id = i.institute_id
-   LEFT JOIN courses c ON s.course = c.course_name
-   ORDER BY s.student_id ASC"
-);
-?>
-<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
-  <title>Manage Students | StudentSathi</title>
-  <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet"/>
-  <link href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.10.5/font/bootstrap-icons.css" rel="stylesheet"/>
-  <style>
-    :root {
-      --sidebar-bg: #001f3f;
-      --sidebar-active: #0d3c91;
-      --primary-blue: #00bfff;
-    }
-    body { 
-      font-family: 'Segoe UI', sans-serif; 
-      background-color: #f4f6f9;
-      overflow-x: hidden;
-      height: 100vh;
-      margin: 0;
-    }
-    .sidebar { 
-      height: 100vh; 
-      background-color: var(--sidebar-bg); 
-      color: white; 
-      padding: 15px 0;
-      position: fixed; 
-      width: 220px; 
-    }
-    .sidebar a { 
-      color: white; 
-      padding: 10px 15px; 
-      display: block; 
-      text-decoration: none; 
-      transition: all 0.3s;
-      font-size: 0.85rem;
-    }
-    .sidebar a:hover, .sidebar a.active { 
-      background-color: var(--sidebar-active); 
-      border-left: 4px solid var(--primary-blue); 
-      padding-left: 11px;
-    }
-    .main-content { 
-      margin-left: 220px;
-      padding: 15px;
-      height: 100vh;
-      overflow-y: auto;
-    }
-    .topbar { 
-      background-color: #ffffff; 
-      padding: 8px 15px; 
-      box-shadow: 0 1px 3px rgba(0,0,0,0.05);
-      position: sticky;
-      top: 0;
-      z-index: 1000;
-    }
-    
-    /* Table styles */
-    .table-responsive {
-      border-radius: 8px;
-      overflow: hidden;
-    }
-    .table th {
-      font-size: 0.75rem;
-      text-transform: uppercase;
-      letter-spacing: 0.5px;
-      background-color: #f8f9fa;
-    }
-    .table td {
-      font-size: 0.85rem;
-      vertical-align: middle;
-    }
-    .status-badge {
-      font-size: 0.65rem;
-      padding: 3px 6px;
-    }
-    .card.shadow-sm {
-      min-height: 530px;
-    }
-    /* Mobile responsive */
-    @media (max-width: 768px) {
-      .sidebar {
-        width: 100%;
-        height: auto;
-        position: relative;
-      }
-      .main-content {
-        margin-left: 0;
-      }
-    }
-  </style>
-  <?= csrf_head() ?>
-</head>
-<body>
-<!-- Sidebar Navigation -->
-<div class="sidebar d-flex flex-column">
-  <div>
-    <div class="text-center mb-3">
-      <img src="logo.png" alt="Logo" width="35">
-      <h5 class="mt-2 mb-0 fs-6">StudentSathi</h5>
-      <p class="small text-muted mb-0">Admin Panel</p>
+portal_header('Students', '', $total . ' students with a login');
+
+// ---------------------------------------------------------------- import: review screen
+if ($review):
+    $good = count(array_filter($review['rows'], fn($r) => !$r['errors']));
+    $badCount = count($review['rows']) - $good; ?>
+  <a href="admin_mstudents.php" class="back-link"><i class="bi bi-arrow-left"></i> Students</a>
+  <div class="page-head">
+    <div><h2>Check the import</h2><p><span class="mono"><?= e($review['file']) ?></span> · <?= count($review['rows']) ?> lines read<?= $review['truncated'] ? ' (only the first ' . IMPORT_MAX_ROWS . ' are used)' : '' ?>. Nothing is saved until you confirm.</p></div>
+    <div class="page-actions">
+      <?php if ($badCount): ?><a class="btn btn-ghost" href="admin_export.php?what=import_errors"><i class="bi bi-download"></i>Error report (CSV)</a><?php endif; ?>
+      <form method="POST"><input type="hidden" name="do" value="import_cancel"><button class="btn btn-ghost">Cancel</button></form>
+      <form method="POST"><input type="hidden" name="do" value="import_commit"><button class="btn btn-primary" <?= $good ? '' : 'disabled' ?>><i class="bi bi-check2"></i>Import <?= $good ?> valid students</button></form>
     </div>
-    <a href="admin_dashboard.php"><i class="bi bi-speedometer2 me-2"></i> Dashboard</a>
-    <a href="admin_minstitutes.php"><i class="bi bi-bank me-2"></i> Manage Institutes</a>
-    <a href="admin_mcourses.php"><i class="bi bi-book me-2"></i> Manage Courses</a>
-    <a href="admin_mstudents.php" class="active"><i class="bi bi-people-fill me-2"></i> Manage Students</a>
-    <a href="admin_mfaculty.php"><i class="bi bi-person-video3 me-2"></i> Manage Faculty</a>
-    <a href="admin_allocation.php"><i class="bi bi-diagram-3 me-2"></i> Course Allocation</a>
-    <a href="admin_activity.php"><i class="bi bi-shield-check me-2"></i> Activity Log</a>
-    <a href="admin_analytics.php"><i class="bi bi-bar-chart-fill me-2"></i> Analytics</a>
-    <a href="admin_message.php"><i class="bi bi-envelope-fill me-2"></i> Messages</a>
-    <a href="admin_settings.php"><i class="bi bi-gear-fill me-2"></i> Settings</a>
   </div>
-  <div class="mt-auto">
-    <a href="logout.php" class="logout-btn text-center d-block">
-      <i class="bi bi-box-arrow-right me-2"></i> Logout
-    </a>
+  <div class="row g-3 mb-3">
+    <?= kpi('Ready to import', $good, 'bi-check2-circle', 'Lines that passed every check', 'ok') ?>
+    <?= kpi('With problems', $badCount, 'bi-exclamation-triangle', $badCount ? 'These lines are skipped' : 'No problems found', $badCount ? 'bad' : 'ok') ?>
   </div>
+  <div class="card" data-table data-page-size="25">
+    <div class="toolbar">
+      <div class="input-icon"><i class="bi bi-search"></i><input type="search" class="form-control form-control-sm" placeholder="Search lines" aria-label="Search lines" data-table-search></div>
+      <select class="form-select form-select-sm" data-table-filter="5" aria-label="Filter by result"><option value="">All lines</option><option>Ready</option><option>Problem</option></select>
+    </div>
+    <div class="table-responsive"><table class="table table-stack">
+      <thead><tr><th data-sort="num">Line</th><th data-sort="text">Name</th><th data-sort="text">Email</th><th>Phone</th><th data-sort="text">Institute and course</th><th data-sort="text">Result</th></tr></thead>
+      <tbody>
+      <?php foreach ($review['rows'] as $r): ?>
+        <tr>
+          <td class="num" data-v="<?= (int) $r['line'] ?>"><?= (int) $r['line'] ?></td>
+          <td data-v="<?= e($r['name']) ?>"><span class="cell-main"><?= e($r['name'] ?: '(empty)') ?></span></td>
+          <td data-v="<?= e($r['email']) ?>"><?= e($r['email'] ?: '(empty)') ?></td>
+          <td><?= e($r['phone'] ?: '–') ?></td>
+          <td data-v="<?= e($r['institute']) ?>"><?= e($r['institute'] ?: '(empty)') ?><span class="cell-sub"><?= e($r['course'] ?: 'No course') ?></span></td>
+          <td data-v="<?= $r['errors'] ? 'Problem' : 'Ready' ?>"><?= $r['errors'] ? chip('Problem', 'bad') . '<span class="cell-sub mt-1 text-bad">' . e(implode(' ', $r['errors'])) . '</span>' : chip('Ready', 'ok') ?></td>
+        </tr>
+      <?php endforeach; ?>
+      </tbody>
+    </table></div>
+  </div>
+  <?php portal_footer(); exit;
+endif; ?>
+
+<?php if ($done): ?>
+  <div class="alert alert-success d-flex flex-wrap align-items-center gap-3"><i class="bi bi-check2-circle"></i>
+    <span class="flex-grow-1"><?= count($_SESSION['import_created']) ?> students were imported. Each one has a temporary password and must change it at first sign-in. Download the list now; it can be downloaded only once.</span>
+    <a class="btn btn-primary btn-sm" href="admin_export.php?what=import_logins"><i class="bi bi-download"></i>Download logins (CSV)</a>
+  </div>
+<?php endif; ?>
+
+<div class="card" id="studentsCard" data-size="<?= (int) pref('rows', ROWS_PER_PAGE) ?>">
+  <div class="toolbar">
+    <div class="input-icon"><i class="bi bi-search"></i><input type="search" class="form-control form-control-sm" id="fQ" placeholder="Search name, email, phone or enrolment no." aria-label="Search students" value="<?= e($_GET['q'] ?? '') ?>"></div>
+    <select class="form-select form-select-sm" id="fInstitute" aria-label="Filter by institute"><option value="">All institutes</option>
+      <?php foreach ($institutes as $i): ?><option value="<?= (int) $i['institute_id'] ?>"><?= e($i['name']) ?></option><?php endforeach; ?></select>
+    <select class="form-select form-select-sm" id="fCourse" aria-label="Filter by course"><option value="">All courses</option>
+      <?php foreach ($courses as $c): ?><option value="<?= (int) $c['course_id'] ?>"><?= e($c['course_name']) ?></option><?php endforeach; ?></select>
+    <select class="form-select form-select-sm" id="fStatus" aria-label="Filter by standing"><option value="">Any standing</option><option value="risk" <?= ($_GET['status'] ?? '') === 'risk' ? 'selected' : '' ?>>Needs attention</option><option value="ok">On track</option></select>
+    <span class="spacer"></span>
+    <a class="btn btn-ghost btn-sm" id="exportLink" href="admin_export.php?what=students"><i class="bi bi-download"></i>Export CSV</a>
+    <button type="button" class="btn btn-ghost btn-sm" data-bs-toggle="modal" data-bs-target="#importModal"><i class="bi bi-upload"></i>Import CSV</button>
+    <button type="button" class="btn btn-primary btn-sm" id="addBtn"><i class="bi bi-plus-lg"></i>Add student</button>
+  </div>
+  <div class="table-responsive">
+    <table class="table table-stack" id="studentsTable">
+      <thead><tr>
+        <th data-key="name" tabindex="0">Student</th><th data-key="institute" tabindex="0">Institute and programme</th>
+        <th data-key="attendance" tabindex="0" style="min-width:150px">Attendance</th><th data-key="score" tabindex="0">Score</th>
+        <th data-key="joined" tabindex="0">Joined</th><th><span class="visually-hidden">Actions</span></th>
+      </tr></thead>
+      <tbody aria-live="polite"></tbody>
+    </table>
+  </div>
+  <div class="table-foot"><span id="studentsInfo">Loading students</span><div class="pager" id="studentsPager"></div></div>
 </div>
 
-<!-- Main Content Area -->
-<div class="main-content">
-  <!-- Topbar with User Info -->
-  <div class="topbar d-flex justify-content-between align-items-center mb-3">
-    <div class="d-flex align-items-center gap-2">
-      <h4 class="fw-bold m-0 text-primary fs-6">
-        <i class="bi bi-people-fill me-1"></i>Manage Students
-      </h4>
+<!-- add / edit -->
+<div class="modal fade" id="studentModal" tabindex="-1" aria-labelledby="studentTitle" aria-hidden="true" data-auto-open><div class="modal-dialog modal-dialog-centered"><form class="modal-content" method="POST" action="admin_mstudents.php" id="studentForm">
+  <div class="modal-header"><h2 class="modal-title" id="studentTitle">Add student</h2><button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button></div>
+  <div class="modal-body">
+    <input type="hidden" name="do" value="create"><input type="hidden" name="student_id" value="">
+    <div class="mb-3"><label class="form-label" for="s_name">Full name</label><input class="form-control" id="s_name" name="name" minlength="3" maxlength="100" required></div>
+    <div class="row g-3 mb-3">
+      <div class="col-sm-7"><label class="form-label" for="s_email">Email (used to sign in)</label><input type="email" class="form-control" id="s_email" name="email" maxlength="100" required></div>
+      <div class="col-sm-5"><label class="form-label" for="s_phone">Phone</label><input class="form-control" id="s_phone" name="phone" pattern="[0-9]{10}" maxlength="10" inputmode="numeric" placeholder="10 digits"></div>
     </div>
-    <div class="d-flex align-items-center gap-2">
-      <div class="dropdown">
-        <button class="btn btn-link text-muted p-0" type="button" id="notificationDropdown" data-bs-toggle="dropdown">
-          <i class="bi bi-bell-fill fs-6"></i>
-          <span class="position-absolute top-0 start-100 translate-middle badge rounded-pill bg-danger" style="font-size: 0.5rem;">
-            3
-          </span>
-        </button>
-        <ul class="dropdown-menu dropdown-menu-end" aria-labelledby="notificationDropdown">
-          <li><h6 class="dropdown-header fs-6">Notifications</h6></li>
-          <li><a class="dropdown-item fs-6" href="#">New student registration</a></li>
-          <li><a class="dropdown-item fs-6" href="#">Faculty meeting reminder</a></li>
-          <li><a class="dropdown-item fs-6" href="#">System maintenance scheduled</a></li>
-        </ul>
-      </div>
-      <span class="text-muted small fs-6" id="lastLogin">Today, 10:30 AM</span>
-      <img src="logo.png" alt="Admin" class="rounded-circle" id="adminAvatar" width="25" height="25">
-    </div>
+    <div class="mb-3"><label class="form-label" for="s_inst">Institute</label><select class="form-select" id="s_inst" name="institute_id" required><?= institute_options($institutes) ?></select></div>
+    <div class="mb-1"><label class="form-label" for="s_course">Main course</label><select class="form-select" id="s_course" name="course_id"><?= course_options($courses) ?></select>
+      <div class="form-text">The student is enrolled in this course straight away. More courses can be added in Course Allocation.</div></div>
+    <p class="form-text mb-0 mt-3" id="studentHint">A login is created with a random temporary password. It is shown to you once and the student must change it at first sign-in.</p>
   </div>
+  <div class="modal-footer"><button type="button" class="btn btn-ghost" data-bs-dismiss="modal">Cancel</button><button class="btn btn-primary" id="studentSave">Add student</button></div>
+</form></div></div>
 
-  <!-- Flash Message -->
-  <?php if ($flash): ?>
-  <div class="alert alert-info alert-dismissible fade show" role="alert">
-    <?php echo htmlspecialchars($flash); ?>
-    <button type="button" class="btn-close" data-bs-dismiss="alert"></button>
+<!-- import -->
+<div class="modal fade" id="importModal" tabindex="-1" aria-labelledby="importTitle" aria-hidden="true" data-auto-open="import"><div class="modal-dialog modal-dialog-centered"><form class="modal-content" method="POST" action="admin_mstudents.php" enctype="multipart/form-data">
+  <div class="modal-header"><h2 class="modal-title" id="importTitle">Import students from CSV</h2><button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button></div>
+  <div class="modal-body">
+    <input type="hidden" name="do" value="import_preview">
+    <ol class="small text-2 ps-3 mb-3">
+      <li>Download the <a href="admin_export.php?what=import_template">template</a>. Columns: <span class="mono">name, email, phone, institute, course</span>.</li>
+      <li>Institute must match a name in the system. Course is optional and can be the course name or its code.</li>
+      <li>Upload the file. Every line is checked and you see the result before anything is saved.</li>
+    </ol>
+    <label class="dropzone d-block" for="csv"><i class="bi bi-filetype-csv"></i><b id="csvName">Choose a CSV file</b><span>Up to <?= IMPORT_MAX_ROWS ?> students, 512 KB at most</span>
+      <input type="file" class="visually-hidden" id="csv" name="csv" accept=".csv,text/csv" required></label>
   </div>
-  <?php endif; ?>
+  <div class="modal-footer"><button type="button" class="btn btn-ghost" data-bs-dismiss="modal">Cancel</button><button class="btn btn-primary"><i class="bi bi-search"></i>Check file</button></div>
+</form></div></div>
 
-  <!-- Student Management Content -->
-  <div class="card shadow-sm mb-3">
-    <div class="card-body">
-      <div class="d-flex justify-content-between align-items-center mb-3">
-        <h5 class="card-title mb-0 fs-6">Student Records</h5>
-        <button class="btn btn-primary btn-sm" data-bs-toggle="modal" data-bs-target="#addStudentModal">
-          <i class="bi bi-plus-lg me-1"></i> Add Student
-        </button>
-      </div>
-      
-      <div class="row mb-3">
-        <div class="col-md-6">
-          <div class="input-group input-group-sm">
-            <span class="input-group-text"><i class="bi bi-search"></i></span>
-            <input type="text" class="form-control form-control-sm" id="studentSearch" placeholder="Search students...">
-          </div>
-        </div>
-        <div class="col-md-6">
-          <select class="form-select form-select-sm" id="sortBy">
-            <option selected value="">Sort by</option>
-            <option value="name-asc">Name (A-Z)</option>
-            <option value="name-desc">Name (Z-A)</option>
-            <option value="recent">Recently Added</option>
-          </select>
-        </div>
-      </div>
-      
-      <div class="table-responsive">
-        <table class="table table-hover" id="studentsTable">
-          <thead>
-            <tr>
-              <th scope="col">ID</th>
-              <th scope="col">Name</th>
-              <th scope="col">Email</th>
-              <th scope="col">Institute</th>
-              <th scope="col">Course</th>
-              <th scope="col">Actions</th>
-            </tr>
-          </thead>
-          <tbody id="studentsTableBody">
-            <?php if ($students && $students->num_rows > 0): ?>
-              <?php while($row = $students->fetch_assoc()): ?>
-              <tr data-id="<?php echo (int)$row['student_id']; ?>" data-name="<?php echo htmlspecialchars($row['full_name']); ?>">
-                <td><?php echo (int)$row['student_id']; ?></td>
-                <td>
-                  <div class="d-flex align-items-center">
-                    <img src="logo.png" alt="Student" class="rounded-circle me-2" width="30" height="30">
-                    <span><?php echo htmlspecialchars($row['full_name']); ?></span>
-                  </div>
-                </td>
-                <td><?php echo htmlspecialchars($row['email']); ?></td>
-                <td><?php echo htmlspecialchars($row['institute_name'] ?? 'N/A'); ?></td>
-                <td><?php echo htmlspecialchars($row['course'] ?? 'N/A'); ?></td>
-                <td>
-                  <button class="btn btn-sm btn-outline-primary view-btn" title="View" 
-                          data-bs-toggle="modal" data-bs-target="#viewStudentModal"
-                          data-id="<?php echo (int)$row['student_id']; ?>"
-                          data-name="<?php echo htmlspecialchars($row['full_name'], ENT_QUOTES); ?>"
-                          data-email="<?php echo htmlspecialchars($row['email'], ENT_QUOTES); ?>"
-                          data-phone="<?php echo htmlspecialchars($row['phone'] ?? '', ENT_QUOTES); ?>"
-                          data-institute="<?php echo htmlspecialchars($row['institute_name'] ?? '', ENT_QUOTES); ?>"
-                          data-course="<?php echo htmlspecialchars($row['course'] ?? '', ENT_QUOTES); ?>">
-                    <i class="bi bi-eye"></i></button>
-                  <button class="btn btn-sm btn-outline-secondary edit-btn" title="Edit" 
-                          data-bs-toggle="modal" data-bs-target="#editStudentModal"
-                          data-id="<?php echo (int)$row['student_id']; ?>"
-                          data-name="<?php echo htmlspecialchars($row['full_name'], ENT_QUOTES); ?>"
-                          data-email="<?php echo htmlspecialchars($row['email'], ENT_QUOTES); ?>"
-                          data-phone="<?php echo htmlspecialchars($row['phone'] ?? '', ENT_QUOTES); ?>"
-                          data-institute="<?php echo (int)$row['institute_id']; ?>"
-                          data-course-id="<?php echo (int)($row['course_id'] ?? 0); ?>"
-                          data-course="<?php echo htmlspecialchars($row['course'] ?? '', ENT_QUOTES); ?>">
-                    <i class="bi bi-pencil"></i></button>
-                  <form method="POST" action="admin_mstudents.php" class="d-inline" onsubmit="return confirm('Delete this student?');">
-                    <input type="hidden" name="action" value="delete_student">
-                    <input type="hidden" name="student_id" value="<?php echo (int)$row['student_id']; ?>">
-                    <button class="btn btn-sm btn-outline-danger" title="Delete"><i class="bi bi-trash"></i></button>
-                  </form>
-                </td>
-              </tr>
-              <?php endwhile; ?>
-            <?php else: ?>
-              <tr><td colspan="6" class="text-center text-muted">No students found.</td></tr>
-            <?php endif; ?>
-          </tbody>
-        </table>
-      </div>
-      
-      <nav aria-label="Page navigation">
-        <ul class="pagination pagination-sm justify-content-end">
-          <li class="page-item disabled">
-            <a class="page-link" href="#" tabindex="-1" aria-disabled="true">Previous</a>
-          </li>
-          <li class="page-item active"><a class="page-link" href="#">1</a></li>
-          <li class="page-item"><a class="page-link" href="#">2</a></li>
-          <li class="page-item"><a class="page-link" href="#">3</a></li>
-          <li class="page-item">
-            <a class="page-link" href="#">Next</a>
-          </li>
-        </ul>
-      </nav>
-    </div>
-  </div>
-</div>
-
-<!-- Add Student Modal -->
-<div class="modal fade" id="addStudentModal" tabindex="-1" aria-hidden="true">
-  <div class="modal-dialog">
-    <div class="modal-content">
-      <div class="modal-header">
-        <h5 class="modal-title">Add New Student</h5>
-        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
-      </div>
-      <div class="modal-body">
-        <form id="studentForm" method="POST" action="admin_mstudents.php">
-          <input type="hidden" name="action" value="add_student">
-          <div class="mb-3">
-            <label class="form-label">Full Name</label>
-            <input type="text" class="form-control" name="studentName" required>
-          </div>
-          <div class="mb-3">
-            <label class="form-label">Email</label>
-            <input type="email" class="form-control" name="studentEmail" required>
-          </div>
-          <div class="mb-3">
-            <label class="form-label">Phone</label>
-            <input type="tel" class="form-control" name="studentPhone">
-          </div>
-          <div class="mb-3">
-            <label class="form-label">Institute</label>
-            <select class="form-select" name="studentInstitute" required>
-              <option value="">Select Institute</option>
-              <?php 
-              if ($institutes && $institutes->num_rows > 0) {
-                  $institutes->data_seek(0);
-                  while($inst = $institutes->fetch_assoc()) {
-                      echo '<option value="'.(int)$inst['institute_id'].'">'.htmlspecialchars($inst['name']).'</option>';
-                  }
-              }
-              ?>
-            </select>
-          </div>
-          <div class="mb-3">
-            <label class="form-label">Course</label>
-            <select class="form-select" name="studentCourse" required>
-              <option value="">Select Course</option>
-              <?php 
-              if ($courses_list && $courses_list->num_rows > 0) {
-                  $courses_list->data_seek(0);
-                  while($course = $courses_list->fetch_assoc()) {
-                      echo '<option value="'.(int)$course['course_id'].'">'.htmlspecialchars($course['course_name']).'</option>';
-                  }
-              }
-              ?>
-            </select>
-          </div>
-          <div class="modal-footer">
-            <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
-            <button type="submit" class="btn btn-primary">Save Student</button>
-          </div>
-        </form>
-      </div>
-    </div>
-  </div>
-</div>
-
-<!-- View Student Modal -->
-<div class="modal fade" id="viewStudentModal" tabindex="-1" aria-hidden="true">
-  <div class="modal-dialog">
-    <div class="modal-content">
-      <div class="modal-header">
-        <h5 class="modal-title">Student Details</h5>
-        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
-      </div>
-      <div class="modal-body" id="studentDetails">
-        <!-- Details will be populated here -->
-      </div>
-      <div class="modal-footer">
-        <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Close</button>
-      </div>
-    </div>
-  </div>
-</div>
-
-<!-- Edit Student Modal -->
-<div class="modal fade" id="editStudentModal" tabindex="-1" aria-hidden="true">
-  <div class="modal-dialog">
-    <div class="modal-content">
-      <div class="modal-header">
-        <h5 class="modal-title">Edit Student</h5>
-        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
-      </div>
-      <div class="modal-body">
-        <form id="editStudentForm" method="POST" action="admin_mstudents.php">
-          <input type="hidden" name="action" value="update_student">
-          <input type="hidden" name="editStudentId" id="editStudentId">
-          <div class="mb-3">
-            <label class="form-label">Full Name</label>
-            <input type="text" class="form-control" name="editStudentName" id="editStudentName" required>
-          </div>
-          <div class="mb-3">
-            <label class="form-label">Email</label>
-            <input type="email" class="form-control" name="editStudentEmail" id="editStudentEmail" required>
-          </div>
-          <div class="mb-3">
-            <label class="form-label">Phone</label>
-            <input type="tel" class="form-control" name="editStudentPhone" id="editStudentPhone">
-          </div>
-          <div class="mb-3">
-            <label class="form-label">Institute</label>
-            <select class="form-select" name="editStudentInstitute" id="editStudentInstitute" required>
-              <option value="">Select Institute</option>
-              <?php 
-              if ($institutes && $institutes->num_rows > 0) {
-                  $institutes->data_seek(0);
-                  while($inst = $institutes->fetch_assoc()) {
-                      echo '<option value="'.(int)$inst['institute_id'].'">'.htmlspecialchars($inst['name']).'</option>';
-                  }
-              }
-              ?>
-            </select>
-          </div>
-          <div class="mb-3">
-            <label class="form-label">Course</label>
-            <select class="form-select" name="editStudentCourse" id="editStudentCourse" required>
-              <option value="">Select Course</option>
-              <?php 
-              if ($courses_list && $courses_list->num_rows > 0) {
-                  $courses_list->data_seek(0);
-                  while($course = $courses_list->fetch_assoc()) {
-                      echo '<option value="'.(int)$course['course_id'].'">'.htmlspecialchars($course['course_name']).'</option>';
-                  }
-              }
-              ?>
-            </select>
-          </div>
-          <div class="modal-footer">
-            <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
-            <button type="submit" class="btn btn-primary">Update Student</button>
-          </div>
-        </form>
-      </div>
-    </div>
-  </div>
-</div>
-
-<!-- Scripts -->
-<script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/js/bootstrap.bundle.min.js"></script>
-<script>
-document.addEventListener('DOMContentLoaded', function() {
-  
-  // View Student - populate modal with data
-  document.querySelectorAll('.view-btn').forEach(btn => {
-    btn.addEventListener('click', function() {
-      const name = this.getAttribute('data-name');
-      const email = this.getAttribute('data-email');
-      const phone = this.getAttribute('data-phone');
-      const institute = this.getAttribute('data-institute');
-      const course = this.getAttribute('data-course');
-      const id = this.getAttribute('data-id');
-      
-      document.getElementById('studentDetails').innerHTML = `
-        <div class="text-center mb-3">
-          <img src="logo.png" alt="Student" class="rounded-circle" width="100" height="100">
-        </div>
-        <p><strong>ID:</strong> ${id}</p>
-        <p><strong>Name:</strong> ${name}</p>
-        <p><strong>Email:</strong> ${email}</p>
-        <p><strong>Phone:</strong> ${phone || 'N/A'}</p>
-        <p><strong>Institute:</strong> ${institute}</p>
-        <p><strong>Course:</strong> ${course}</p>
-      `;
-    });
-  });
-  
-  // Edit Student - populate form with data
-  document.querySelectorAll('.edit-btn').forEach(btn => {
-    btn.addEventListener('click', function() {
-      const studentId = this.getAttribute('data-id');
-      const studentName = this.getAttribute('data-name');
-      const studentEmail = this.getAttribute('data-email');
-      const studentPhone = this.getAttribute('data-phone');
-      const instituteId = this.getAttribute('data-institute');
-      const courseId = this.getAttribute('data-course-id');
-      
-      console.log('Edit clicked:', {studentId, studentName, studentEmail, studentPhone, instituteId, courseId});
-      
-      document.getElementById('editStudentId').value = studentId;
-      document.getElementById('editStudentName').value = studentName;
-      document.getElementById('editStudentEmail').value = studentEmail;
-      document.getElementById('editStudentPhone').value = studentPhone;
-      document.getElementById('editStudentInstitute').value = instituteId;
-      document.getElementById('editStudentCourse').value = courseId;
-    });
-  });
-  
-  
-  // Search functionality
-  document.getElementById('studentSearch').addEventListener('input', function() {
-    const searchTerm = this.value.toLowerCase();
-    const rows = document.querySelectorAll('#studentsTableBody tr[data-id]');
-    
-    rows.forEach(row => {
-      const nameEl = row.cells[1].querySelector('span');
-      if (!nameEl) return; // Skip if no name element
-      
-      const name = nameEl.textContent.toLowerCase();
-      const email = row.cells[2].textContent.toLowerCase();
-      const institute = row.cells[3].textContent.toLowerCase();
-      const course = row.cells[4].textContent.toLowerCase();
-      
-      if (name.includes(searchTerm) || email.includes(searchTerm) || 
-          institute.includes(searchTerm) || course.includes(searchTerm)) {
-        row.style.display = '';
-      } else {
-        row.style.display = 'none';
-      }
-    });
-  });
-  
-  // Sort functionality
-  document.getElementById('sortBy').addEventListener('change', function() {
-    const sortBy = this.value;
-    const tbody = document.getElementById('studentsTableBody');
-    const rows = Array.from(tbody.querySelectorAll('tr[data-id]'));
-    
-    if (!sortBy || rows.length === 0) return;
-    
-    rows.sort((a, b) => {
-      const aNameEl = a.cells[1].querySelector('span');
-      const bNameEl = b.cells[1].querySelector('span');
-      
-      if (!aNameEl || !bNameEl) return 0;
-      
-      const aValue = aNameEl.textContent;
-      const bValue = bNameEl.textContent;
-      
-      if (sortBy === 'name-asc') {
-        return aValue.localeCompare(bValue);
-      } else if (sortBy === 'name-desc') {
-        return bValue.localeCompare(aValue);
-      } else if (sortBy === 'recent') {
-        const aId = parseInt(a.getAttribute('data-id'));
-        const bId = parseInt(b.getAttribute('data-id'));
-        return bId - aId; // Higher ID = more recent
-      }
-      return 0;
-    });
-    
-    // Re-add sorted rows
-    rows.forEach(row => tbody.appendChild(row));
-  });
-  
-});
-</script>
-</body>
-</html>
+<form method="POST" action="admin_mstudents.php" id="rowAction" hidden><input type="hidden" name="do"><input type="hidden" name="student_id"></form>
+<?php portal_footer(['assets/js/students.js']);

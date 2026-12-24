@@ -1,748 +1,209 @@
 <?php
+// Admin: conversations with faculty and students, and announcements to a whole group.
 require_once __DIR__ . '/includes/auth.php';
-require_role('admin');          // only signed-in admins can open this page
+require_once __DIR__ . '/includes/layout.php';
+require_role('admin');
+require_permission('messages.send');
 
-// Assume admin is logged in with user_id = 1 (you should get this from session)
-$admin_id = current_user_id();
-$admin_type = 'admin';
+$me = current_user_id();
+$tab = ($_GET['tab'] ?? '') === 'announce' ? 'announce' : 'chat';
+$groups = ['students' => 'All students', 'faculty' => 'All faculty', 'everyone' => 'Students and faculty'];
 
-// Handle AJAX requests
-if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
-    header('Content-Type: application/json');
-    
-    if ($_POST['action'] === 'send_message') {
-        $receiver_id = (int)$_POST['receiver_id'];
-        $receiver_type = $_POST['receiver_type'];
-        $subject = $_POST['subject'] ?? '';
-        $message = $_POST['message'];
-        
-        $stmt = $conn->prepare("INSERT INTO messages (sender_id, sender_type, receiver_id, receiver_type, subject, message) VALUES (?, ?, ?, ?, ?, ?)");
-        $stmt->bind_param("isisss", $admin_id, $admin_type, $receiver_id, $receiver_type, $subject, $message);
-        
-        if ($stmt->execute()) {
-            echo json_encode(['success' => true, 'message_id' => $stmt->insert_id]);
-        } else {
-            echo json_encode(['success' => false, 'error' => $conn->error]);
+if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    $do = post('do');
+
+    if ($do === 'announce') {
+        require_permission('announcements.post');
+        $subject = post('subject', 150);
+        $text = post('message', 2000);
+        $to = post('to');
+        $instituteId = (int) post('institute_id');
+        if (mb_strlen($subject) < 3 || mb_strlen($text) < 5 || !isset($groups[$to])) {
+            flash('Enter a subject, a message and choose who should receive it.', 'error');
+            redirect('admin_message.php?tab=announce');
         }
-        exit;
+        $people = [];
+        if ($to !== 'faculty') {
+            foreach (rows('SELECT student_id AS id, user_id FROM student' . ($instituteId ? ' WHERE institute_id = ?' : ''), $instituteId ? [$instituteId] : []) as $p) { $people[] = ['student', $p]; }
+        }
+        if ($to !== 'students') {
+            foreach (rows('SELECT faculty_id AS id, user_id FROM faculty' . ($instituteId ? ' WHERE institute_id = ?' : ''), $instituteId ? [$instituteId] : []) as $p) { $people[] = ['faculty', $p]; }
+        }
+        $conn->begin_transaction();
+        foreach ($people as [$type, $p]) {
+            // One row per recipient, so each person has their own read state.
+            q('INSERT INTO messages (sender_id, sender_type, receiver_id, receiver_type, subject, message) VALUES (?, "admin", ?, ?, ?, ?)', [$me, (int) $p['id'], $type, $subject, $text]);
+            notify((int) $p['user_id'], 'message', 'Announcement: ' . $subject, mb_strimwidth($text, 0, 120, '…'), 'inbox.php');
+        }
+        $conn->commit();
+        log_activity('Posted an announcement to ' . count($people) . ' people: ' . $subject);
+        flash($people ? 'Announcement sent to ' . count($people) . ' people.' : 'Nobody matches that choice, so nothing was sent.', $people ? 'success' : 'error');
+        redirect('admin_message.php?tab=announce');
     }
-    
-    if ($_POST['action'] === 'get_messages') {
-        $conversation_user_id = (int)$_POST['user_id'];
-        $conversation_user_type = $_POST['user_type'];
-        
-        $stmt = $conn->prepare("
-            SELECT message_id, sender_id, sender_type, receiver_id, receiver_type, subject, message, is_read, created_at
-            FROM messages
-            WHERE (sender_id = ? AND sender_type = ? AND receiver_id = ? AND receiver_type = ?)
-               OR (sender_id = ? AND sender_type = ? AND receiver_id = ? AND receiver_type = ?)
-            ORDER BY created_at ASC
-        ");
-        $stmt->bind_param("isisisis", 
-            $admin_id, $admin_type, $conversation_user_id, $conversation_user_type,
-            $conversation_user_id, $conversation_user_type, $admin_id, $admin_type
-        );
-        $stmt->execute();
-        $result = $stmt->get_result();
-        
-        $messages = [];
-        while ($row = $result->fetch_assoc()) {
-            $messages[] = $row;
+
+    if ($do === 'delete_announcement') {
+        require_permission('announcements.post');
+        $a = one('SELECT subject, message, created_at FROM messages WHERE message_id = ? AND sender_type = "admin" AND sender_id = ? AND subject IS NOT NULL', [(int) post('id'), $me]);
+        if ($a) {
+            q('DELETE FROM messages WHERE sender_type = "admin" AND sender_id = ? AND subject = ? AND message = ? AND created_at BETWEEN ? - INTERVAL 1 MINUTE AND ? + INTERVAL 1 MINUTE',
+              [$me, $a['subject'], $a['message'], $a['created_at'], $a['created_at']]);
+            log_activity('Deleted the announcement: ' . $a['subject']);
+            flash('Announcement removed from every inbox.');
         }
-        
-        // Mark messages as read
-        $update_stmt = $conn->prepare("UPDATE messages SET is_read = 1 WHERE receiver_id = ? AND receiver_type = ? AND sender_id = ? AND sender_type = ?");
-        $update_stmt->bind_param("isis", $admin_id, $admin_type, $conversation_user_id, $conversation_user_type);
-        $update_stmt->execute();
-        
-        echo json_encode(['success' => true, 'messages' => $messages]);
-        exit;
+        redirect('admin_message.php?tab=announce');
     }
-    
-    if ($_POST['action'] === 'get_users') {
-        $user_type = $_POST['user_type'];
-        $users = [];
-        
-        if ($user_type === 'student') {
-            $result = $conn->query("SELECT student_id as id, full_name as name, email FROM student ORDER BY full_name");
-            if ($result) {
-                while ($row = $result->fetch_assoc()) {
-                    $users[] = $row;
-                }
-            }
-        } elseif ($user_type === 'faculty') {
-            $result = $conn->query("SELECT f.faculty_id as id, f.name, u.email FROM faculty f JOIN users u ON f.user_id = u.user_id ORDER BY f.name");
-            if ($result) {
-                while ($row = $result->fetch_assoc()) {
-                    $users[] = $row;
-                }
-            }
+
+    if ($do === 'send' && preg_match('/^(student|faculty)-(\d+)$/', post('with'), $m)) {      // used when JavaScript is off
+        $text = post('message', 2000);
+        $person = $m[1] === 'student' ? one('SELECT user_id FROM student WHERE student_id = ?', [(int) $m[2]]) : one('SELECT user_id FROM faculty WHERE faculty_id = ?', [(int) $m[2]]);
+        if ($person && $text !== '') {
+            q('INSERT INTO messages (sender_id, sender_type, receiver_id, receiver_type, subject, message) VALUES (?, "admin", ?, ?, NULL, ?)', [$me, (int) $m[2], $m[1], $text]);
+            notify((int) $person['user_id'], 'message', 'New message from the admin office', mb_strimwidth($text, 0, 120, '…'), 'inbox.php');
         }
-        
-        echo json_encode(['success' => true, 'users' => $users, 'count' => count($users)]);
-        exit;
+        redirect('admin_message.php?with=' . $m[0]);
     }
 }
 
-// Get all unique conversations with admin
-$conversations_query = "
-    SELECT DISTINCT
-        CASE 
-            WHEN sender_id = $admin_id THEN receiver_id
-            ELSE sender_id
-        END as user_id,
-        CASE 
-            WHEN sender_id = $admin_id THEN receiver_type
-            ELSE sender_type
-        END as user_type
-    FROM messages
-    WHERE (sender_id = $admin_id AND sender_type = '$admin_type')
-       OR (receiver_id = $admin_id AND receiver_type = '$admin_type')
-";
+// Everyone the admin can write to, with the last message and unread count of each conversation.
+// Announcements (admin messages with a subject) do not start a conversation; they still show inside a thread.
+$people = rows(
+    'SELECT "student" AS type, s.student_id AS id, s.full_name AS name, s.enrollment_no AS sub FROM student s
+     UNION ALL SELECT "faculty", f.faculty_id, f.name, COALESCE(f.designation, "Faculty") FROM faculty f ORDER BY name');
+$last = [];
+foreach (rows('SELECT IF(sender_type = "admin", receiver_type, sender_type) AS type, IF(sender_type = "admin", receiver_id, sender_id) AS id,
+                      MAX(message_id) AS last_id, SUM(receiver_type = "admin" AND is_read = 0) AS unread
+               FROM messages WHERE (sender_type = "admin" AND sender_id = ? AND subject IS NULL) OR receiver_type = "admin" GROUP BY type, id', [$me]) as $c) {
+    $last[$c['type'] . '-' . $c['id']] = $c;
+}
+$lastText = [];
+if ($last) {
+    $ids = implode(',', array_map(fn($c) => (int) $c['last_id'], $last));
+    foreach (rows("SELECT message_id, message, created_at, sender_type FROM messages WHERE message_id IN ($ids)") as $t) { $lastText[(int) $t['message_id']] = $t; }
+}
+$threads = [];
+foreach ($people as $p) {
+    $key = $p['type'] . '-' . $p['id'];
+    if (isset($last[$key])) {
+        $t = $lastText[(int) $last[$key]['last_id']] ?? null;
+        $threads[] = $p + ['key' => $key, 'unread' => (int) $last[$key]['unread'], 'last_id' => (int) $last[$key]['last_id'], 'text' => $t['message'] ?? '', 'at' => $t['created_at'] ?? '', 'mine' => ($t['sender_type'] ?? '') === 'admin'];
+    }
+}
+usort($threads, fn($a, $b) => $b['last_id'] <=> $a['last_id']);
 
-$conversations_result = $conn->query($conversations_query);
-$conversations = [];
+$with = preg_match('/^(student|faculty)-(\d+)$/', (string) ($_GET['with'] ?? ''), $m) ? $m[0] : ($tab === 'chat' && $threads ? $threads[0]['key'] : '');
+$current = null;
+foreach ($people as $p) { if ($p['type'] . '-' . $p['id'] === $with) { $current = $p; } }
+$messages = [];
+if ($current) {
+    $messages = rows('SELECT message_id, sender_type, subject, message, created_at FROM messages
+                      WHERE (sender_type = "admin" AND sender_id = ? AND receiver_type = ? AND receiver_id = ?) OR (sender_type = ? AND sender_id = ? AND receiver_type = "admin")
+                      ORDER BY message_id', [$me, $current['type'], (int) $current['id'], $current['type'], (int) $current['id']]);
+    q('UPDATE messages SET is_read = 1 WHERE receiver_type = "admin" AND sender_type = ? AND sender_id = ? AND is_read = 0', [$current['type'], (int) $current['id']]);
+}
+
+$sent = rows('SELECT MIN(message_id) AS id, subject, message, MIN(created_at) AS created_at, COUNT(*) AS people, SUM(is_read) AS seen,
+                     SUM(receiver_type = "student") AS students, SUM(receiver_type = "faculty") AS faculty
+              FROM messages WHERE sender_type = "admin" AND sender_id = ? AND subject IS NOT NULL
+              GROUP BY subject, message, DATE_FORMAT(created_at, "%Y-%m-%d %H:%i") ORDER BY created_at DESC LIMIT 40', [$me]);
+$institutes = rows('SELECT institute_id, name FROM institutes ORDER BY name');
+
+portal_header('Messages', '', 'Conversations and announcements');
 ?>
-<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
-  <title>Messages | StudentSathi</title>
-  <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet"/>
-  <link href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.10.5/font/bootstrap-icons.css" rel="stylesheet"/>
-  <style>
-    :root {
-      --sidebar-bg: #001f3f;
-      --sidebar-active: #0d3c91;
-      --primary-blue: #00bfff;
-    }
-    body { 
-      font-family: 'Segoe UI', sans-serif; 
-      background-color: #f4f6f9;
-      overflow-x: hidden;
-      height: 100vh;
-      margin: 0;
-    }
-    .sidebar { 
-      height: 100vh; 
-      background-color: var(--sidebar-bg); 
-      color: white; 
-      padding: 15px 0;
-      position: fixed; 
-      width: 220px; 
-    }
-    .sidebar a { 
-      color: white; 
-      padding: 10px 15px; 
-      display: block; 
-      text-decoration: none; 
-      transition: all 0.3s;
-      font-size: 0.85rem;
-    }
-    .sidebar a:hover, .sidebar a.active { 
-      background-color: var(--sidebar-active); 
-      border-left: 4px solid var(--primary-blue); 
-      padding-left: 11px;
-    }
-    .main-content { 
-      margin-left: 220px;
-      padding: 15px;
-      height: 100vh;
-      overflow-y: auto;
-    }
-    .topbar { 
-      background-color: #ffffff; 
-      padding: 8px 15px; 
-      box-shadow: 0 1px 3px rgba(0,0,0,0.05);
-      position: sticky;
-      top: 0;
-      z-index: 1000;
-    }
-    
-    /* Message styles */
-    .message-container {
-      display: flex;
-      height: calc(100vh - 150px);
-      border: 1px solid #dee2e6;
-      border-radius: 8px;
-      overflow: hidden;
-    }
-    .conversation-list {
-      width: 300px;
-      border-right: 1px solid #dee2e6;
-      overflow-y: auto;
-      position: relative;
-    }
-    .conversation-header {
-      padding: 10px 15px;
-      border-bottom: 1px solid #dee2e6;
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      background-color: #f8f9fa;
-      position: sticky;
-      top: 0;
-      z-index: 100;
-    }
-    .search-container {
-      padding: 10px 15px;
-      border-bottom: 1px solid #dee2e6;
-      background-color: #f8f9fa;
-      display: none; /* Initially hidden */
-    }
-    .conversation-item {
-      padding: 12px 15px;
-      border-bottom: 1px solid #dee2e6;
-      cursor: pointer;
-      transition: background-color 0.2s;
-    }
-    .conversation-item:hover {
-      background-color: #f8f9fa;
-    }
-    .conversation-item.active {
-      background-color: #e9f5ff;
-    }
-    .conversation-item.unread {
-      background-color: #f8f9fa;
-      font-weight: 500;
-    }
-    .conversation-item.hidden {
-      display: none;
-    }
-    .conversation-avatar {
-      width: 40px;
-      height: 40px;
-      border-radius: 50%;
-      margin-right: 10px;
-    }
-    .conversation-content {
-      flex: 1;
-    }
-    .conversation-time {
-      font-size: 0.7rem;
-      color: #6c757d;
-    }
-    .conversation-preview {
-      font-size: 0.8rem;
-      color: #6c757d;
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
-    }
-    .message-area {
-      flex: 1;
-      display: flex;
-      flex-direction: column;
-    }
-    .message-header {
-      padding: 15px;
-      border-bottom: 1px solid #dee2e6;
-    }
-    .message-body {
-      flex: 1;
-      padding: 15px;
-      overflow-y: auto;
-      background-color: #f8f9fa;
-    }
-    .message-footer {
-      padding: 15px;
-      border-top: 1px solid #dee2e6;
-    }
-    .message-bubble {
-      max-width: 70%;
-      padding: 10px 15px;
-      border-radius: 18px;
-      margin-bottom: 10px;
-      font-size: 0.85rem;
-    }
-    .message-bubble.sent {
-      background-color: #0d6efd;
-      color: white;
-      margin-left: auto;
-    }
-    .message-bubble.received {
-      background-color: white;
-      color: #212529;
-      margin-right: auto;
-      border: 1px solid #dee2e6;
-    }
-    .message-time {
-      font-size: 0.7rem;
-      color: #6c757d;
-      margin-top: 5px;
-      text-align: right;
-    }
-    .empty-message-state {
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      justify-content: center;
-      height: 100%;
-      color: #6c757d;
-    }
-    .empty-message-state i {
-      font-size: 3rem;
-      margin-bottom: 1rem;
-    }
-    .no-results {
-      padding: 20px;
-      text-align: center;
-      color: #6c757d;
-      display: none;
-    }
-    
-    /* New message button */
-    .new-message-btn {
-      position: absolute;
-      bottom: 20px;
-      right: 20px;
-      width: 50px;
-      height: 50px;
-      border-radius: 50%;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      box-shadow: 0 2px 5px rgba(0,0,0,0.2);
-      z-index: 100;
-    }
-    
-    /* Mobile responsive */
-    @media (max-width: 768px) {
-      .sidebar {
-        width: 100%;
-        height: auto;
-        position: relative;
-      }
-      .main-content {
-        margin-left: 0;
-      }
-      .message-container {
-        flex-direction: column;
-        height: auto;
-      }
-      .conversation-list {
-        width: 100%;
-        border-right: none;
-        border-bottom: 1px solid #dee2e6;
-      }
-      .new-message-btn {
-        bottom: 10px;
-        right: 10px;
-        width: 40px;
-        height: 40px;
-      }
-    }
-  </style>
-  <?= csrf_head() ?>
-</head>
-<body>
-<!-- Sidebar Navigation -->
-<div class="sidebar d-flex flex-column">
-  <div>
-    <div class="text-center mb-3">
-      <img src="logo.png" alt="Logo" width="35">
-      <h5 class="mt-2 mb-0 fs-6">StudentSathi</h5>
-      <p class="small text-muted mb-0">Admin Panel</p>
-    </div>
-    <a href="admin_dashboard.php"><i class="bi bi-speedometer2 me-2"></i> Dashboard</a>
-    <a href="admin_minstitutes.php"><i class="bi bi-bank me-2"></i> Manage Institutes</a>
-    <a href="admin_mcourses.php"><i class="bi bi-book me-2"></i> Manage Courses</a>
-    <a href="admin_mstudents.php"><i class="bi bi-people-fill me-2"></i> Manage Students</a>
-    <a href="admin_mfaculty.php"><i class="bi bi-person-video3 me-2"></i> Manage Faculty</a>
-    <a href="admin_allocation.php"><i class="bi bi-diagram-3 me-2"></i> Course Allocation</a>
-    <a href="admin_activity.php"><i class="bi bi-shield-check me-2"></i> Activity Log</a>
-    <a href="admin_analytics.php"><i class="bi bi-bar-chart-fill me-2"></i> Analytics</a>
-    <a href="admin_message.php" class="active"><i class="bi bi-envelope-fill me-2"></i> Messages</a>
-    <a href="admin_settings.php"><i class="bi bi-gear-fill me-2"></i> Settings</a>
-  </div>
-  <div class="mt-auto">
-    <a href="logout.php" class="logout-btn text-center d-block">
-      <i class="bi bi-box-arrow-right me-2"></i> Logout
-    </a>
-  </div>
-</div>
+<ul class="nav nav-tabs mb-3">
+  <li class="nav-item"><a class="nav-link<?= $tab === 'chat' ? ' active' : '' ?>" href="admin_message.php"<?= $tab === 'chat' ? ' aria-current="page"' : '' ?>><i class="bi bi-chat-dots"></i> Conversations</a></li>
+  <li class="nav-item"><a class="nav-link<?= $tab === 'announce' ? ' active' : '' ?>" href="?tab=announce"<?= $tab === 'announce' ? ' aria-current="page"' : '' ?>><i class="bi bi-megaphone"></i> Announcements</a></li>
+</ul>
 
-<!-- Main Content Area -->
-<div class="main-content">
-  <!-- Topbar with User Info -->
-  <div class="topbar d-flex justify-content-between align-items-center mb-3">
-    <div class="d-flex align-items-center gap-2">
-      <h4 class="fw-bold m-0 text-primary fs-6">
-        <i class="bi bi-envelope-fill me-1"></i>Messages
-      </h4>
-    </div>
-    <div class="d-flex align-items-center gap-2">
-      <div class="dropdown">
-        <button class="btn btn-link text-muted p-0" type="button" id="notificationDropdown" data-bs-toggle="dropdown">
-          <i class="bi bi-bell-fill fs-6"></i>
-          <span class="position-absolute top-0 start-100 translate-middle badge rounded-pill bg-danger" style="font-size: 0.5rem;">
-            3
-          </span>
-        </button>
-        <ul class="dropdown-menu dropdown-menu-end" aria-labelledby="notificationDropdown">
-          <li><h6 class="dropdown-header fs-6">Notifications</h6></li>
-          <li><a class="dropdown-item fs-6" href="#">New student registration</a></li>
-          <li><a class="dropdown-item fs-6" href="#">Faculty meeting reminder</a></li>
-          <li><a class="dropdown-item fs-6" href="#">System maintenance scheduled</a></li>
-        </ul>
-      </div>
-      <span class="text-muted small fs-6" id="lastLogin">Today, 10:30 AM</span>
-      <img src="logo.png" alt="Admin" class="rounded-circle" id="adminAvatar" width="25" height="25">
-    </div>
-  </div>
-
-  <!-- Messages Content -->
-  <div class="card shadow-sm">
-    <div class="card-body p-0">
-      <div class="message-container">
-        <!-- Conversation List -->
-        <div class="conversation-list" id="conversationList">
-          <div class="conversation-header">
-            <h6 class="mb-0">Conversations</h6>
-            <button class="btn btn-sm btn-outline-secondary" id="searchToggleButton">
-              <i class="bi bi-search"></i>
-            </button>
+<?php if ($tab === 'announce'): ?>
+<div class="row g-3">
+  <div class="col-lg-5">
+    <div class="card"><div class="card-header"><span>New announcement</span></div>
+      <div class="card-body">
+        <form method="POST" action="admin_message.php?tab=announce" data-confirm="Send this announcement now? Everyone in the chosen group gets it in their inbox and notifications." data-confirm-ok="Send">
+          <input type="hidden" name="do" value="announce">
+          <div class="mb-3"><label class="form-label" for="a_subject">Subject</label><input class="form-control" id="a_subject" name="subject" minlength="3" maxlength="150" required></div>
+          <div class="mb-3"><label class="form-label" for="a_message">Message</label><textarea class="form-control" id="a_message" name="message" rows="5" minlength="5" maxlength="2000" required></textarea></div>
+          <div class="row g-3 mb-3">
+            <div class="col-sm-6"><label class="form-label" for="a_to">Send to</label><select class="form-select" id="a_to" name="to"><?php foreach ($groups as $k => $label): ?><option value="<?= $k ?>"><?= $label ?></option><?php endforeach; ?></select></div>
+            <div class="col-sm-6"><label class="form-label" for="a_inst">Institute</label><select class="form-select" id="a_inst" name="institute_id"><option value="0">All institutes</option>
+              <?php foreach ($institutes as $i): ?><option value="<?= (int) $i['institute_id'] ?>"><?= e($i['name']) ?></option><?php endforeach; ?></select></div>
           </div>
-          <div class="search-container" id="searchContainer">
-            <div class="input-group mb-3">
-              <input type="text" class="form-control" id="searchInput" placeholder="Search conversations...">
-              <button class="btn btn-outline-secondary" type="button" id="clearSearchButton">
-                <i class="bi bi-x"></i>
-              </button>
-            </div>
-          </div>
-          <div class="no-results" id="noResultsMessage">
-            <i class="bi bi-search fs-4"></i>
-            <p class="mt-2">No conversations found</p>
-          </div>
-          
-          <?php
-          if ($conversations_result && $conversations_result->num_rows > 0) {
-              while ($conv = $conversations_result->fetch_assoc()) {
-                  $user_id = $conv['user_id'];
-                  $user_type = $conv['user_type'];
-                  
-                  // Get user name and last message
-                  $user_name = 'Unknown User';
-                  if ($user_type === 'student') {
-                      $user_result = $conn->query("SELECT full_name FROM student WHERE student_id = $user_id");
-                      if ($user_result && $user_result->num_rows > 0) {
-                          $user_name = $user_result->fetch_assoc()['full_name'];
-                      }
-                  } elseif ($user_type === 'faculty') {
-                      $user_result = $conn->query("SELECT name FROM faculty WHERE faculty_id = $user_id");
-                      if ($user_result && $user_result->num_rows > 0) {
-                          $user_name = $user_result->fetch_assoc()['name'];
-                      }
-                  }
-                  
-                  // Get last message
-                  $last_msg_query = "SELECT message, created_at, is_read, sender_type FROM messages 
-                                     WHERE ((sender_id = $user_id AND sender_type = '$user_type' AND receiver_id = $admin_id AND receiver_type = '$admin_type')
-                                        OR (receiver_id = $user_id AND receiver_type = '$user_type' AND sender_id = $admin_id AND sender_type = '$admin_type'))
-                                     ORDER BY created_at DESC LIMIT 1";
-                  $last_msg_result = $conn->query($last_msg_query);
-                  $last_msg = $last_msg_result->fetch_assoc();
-                  
-                  // Skip if no messages
-                  if (!$last_msg) continue;
-                  
-                  // Check if unread
-                  $unread_query = "SELECT COUNT(*) as count FROM messages 
-                                   WHERE sender_id = $user_id AND sender_type = '$user_type' 
-                                   AND receiver_id = $admin_id AND receiver_type = '$admin_type' AND is_read = 0";
-                  $unread_result = $conn->query($unread_query);
-                  $unread_count = $unread_result->fetch_assoc()['count'];
-                  $unread_class = $unread_count > 0 ? 'unread' : '';
-                  
-                  // Format time
-                  $time_diff = time() - strtotime($last_msg['created_at']);
-                  if ($time_diff < 3600) {
-                      $time_str = floor($time_diff / 60) . ' min ago';
-                  } elseif ($time_diff < 86400) {
-                      $time_str = date('g:i A', strtotime($last_msg['created_at']));
-                  } else {
-                      $time_str = date('M j', strtotime($last_msg['created_at']));
-                  }
-                  
-                  $preview = substr($last_msg['message'], 0, 50);
-                  if (strlen($last_msg['message']) > 50) $preview .= '...';
-          ?>
-          <div class="conversation-item <?php echo $unread_class; ?>" 
-               data-user-id="<?php echo $user_id; ?>" 
-               data-user-type="<?php echo $user_type; ?>"
-               data-user-name="<?php echo htmlspecialchars($user_name); ?>"
-               data-search-text="<?php echo strtolower($user_name . ' ' . $user_type); ?>">
-            <div class="d-flex">
-              <img src="logo.png" alt="User" class="conversation-avatar">
-              <div class="conversation-content">
-                <div class="d-flex justify-content-between">
-                  <h6 class="mb-0"><?php echo htmlspecialchars($user_name); ?></h6>
-                  <small class="conversation-time"><?php echo $time_str; ?></small>
-                </div>
-                <p class="conversation-preview mb-0"><?php echo htmlspecialchars($preview); ?></p>
-              </div>
-            </div>
-          </div>
-          <?php
-              }
-          } else {
-              echo '<div class="text-center p-4 text-muted">No conversations yet. Click + to start messaging!</div>';
-          }
-          ?>
-        </div>
-        
-        <!-- Message Area -->
-        <div class="message-area" id="messageArea">
-          <div class="empty-message-state">
-            <i class="bi bi-chat-square-text"></i>
-            <h5>Select a conversation</h5>
-            <p class="text-muted">Choose a chat from the list to start messaging</p>
-          </div>
-        </div>
-      </div>
-    </div>
-  </div>
-  
-  <!-- New Message Button -->
-  <button class="btn btn-primary new-message-btn" data-bs-toggle="modal" data-bs-target="#newMessageModal">
-    <i class="bi bi-plus-lg fs-5"></i>
-  </button>
-</div>
-
-<!-- New Message Modal -->
-<div class="modal fade" id="newMessageModal" tabindex="-1" aria-labelledby="newMessageModalLabel" aria-hidden="true">
-  <div class="modal-dialog">
-    <div class="modal-content">
-      <div class="modal-header">
-        <h5 class="modal-title" id="newMessageModalLabel">New Message</h5>
-        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
-      </div>
-      <div class="modal-body">
-        <form id="newMessageForm">
-          <div class="mb-3">
-            <label for="recipientType" class="form-label">Recipient Type</label>
-            <select class="form-select" id="recipientType">
-              <option value="">Select recipient type</option>
-              <option value="student">Student</option>
-              <option value="faculty">Faculty</option>
-            </select>
-          </div>
-          <div class="mb-3">
-            <label for="recipientSelect" class="form-label">Recipient</label>
-            <select class="form-select" id="recipientSelect">
-              <option value="">Select a recipient</option>
-            </select>
-          </div>
-          <div class="mb-3">
-            <label for="messageSubject" class="form-label">Subject</label>
-            <input type="text" class="form-control" id="messageSubject" placeholder="Subject (optional)">
-          </div>
-          <div class="mb-3">
-            <label for="messageContent" class="form-label">Message</label>
-            <textarea class="form-control" id="messageContent" rows="5" placeholder="Type your message here..."></textarea>
-          </div>
+          <button class="btn btn-primary"><i class="bi bi-send"></i>Send announcement</button>
         </form>
       </div>
-      <div class="modal-footer">
-        <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
-        <button type="button" class="btn btn-primary" id="sendNewMessage">Send Message</button>
+    </div>
+  </div>
+  <div class="col-lg-7">
+    <div class="card"><div class="card-header"><span>Sent announcements</span><span class="sub"><?= count($sent) ?></span></div>
+      <div class="card-body">
+        <?php foreach ($sent as $a): ?>
+          <div class="list-row align-items-start">
+            <div class="date-tile"><b><?= date('d', strtotime($a['created_at'])) ?></b><span><?= date('M', strtotime($a['created_at'])) ?></span></div>
+            <div class="grow"><span class="title"><?= e($a['subject']) ?></span>
+              <div class="meta" style="white-space:normal"><?= e(mb_strimwidth($a['message'], 0, 220, '…')) ?></div>
+              <div class="d-flex gap-2 flex-wrap mt-2"><?php if ($a['students']): ?><span class="tag"><?= (int) $a['students'] ?> students</span><?php endif; ?><?php if ($a['faculty']): ?><span class="tag"><?= (int) $a['faculty'] ?> faculty</span><?php endif; ?>
+                <span class="tag">Read by <?= (int) $a['seen'] ?> of <?= (int) $a['people'] ?></span></div></div>
+            <form method="POST" action="admin_message.php?tab=announce" data-confirm="Remove “<?= e($a['subject']) ?>” from every inbox?">
+              <input type="hidden" name="do" value="delete_announcement"><input type="hidden" name="id" value="<?= (int) $a['id'] ?>">
+              <button class="btn btn-outline-danger btn-sm btn-icon" aria-label="Delete announcement <?= e($a['subject']) ?>"><i class="bi bi-trash3"></i></button></form>
+          </div>
+        <?php endforeach; ?>
+        <?php if (!$sent) echo empty_state('bi-megaphone', 'No announcements yet', 'Write the first one with the form on the left.'); ?>
       </div>
     </div>
   </div>
 </div>
 
-<!-- Scripts -->
-<script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/js/bootstrap.bundle.min.js"></script>
-<script>
-  // Current active conversation
-  let activeUserId = null;
-  let activeUserType = null;
-  let activeUserName = null;
-
-  // Update last login time
-  const lastLogin = localStorage.getItem('lastLogin') || new Date().toISOString();
-  const options = { hour: '2-digit', minute: '2-digit' };
-  const formattedDate = new Date(lastLogin).toLocaleTimeString('en-US', options);
-  document.getElementById('lastLogin').textContent = `Today, ${formattedDate}`;
-
-  // Handle conversation item clicks
-  document.querySelectorAll('.conversation-item').forEach(item => {
-    item.addEventListener('click', function() {
-      document.querySelectorAll('.conversation-item').forEach(i => i.classList.remove('active'));
-      this.classList.add('active');
-      this.classList.remove('unread');
-      
-      activeUserId = this.getAttribute('data-user-id');
-      activeUserType = this.getAttribute('data-user-type');
-      activeUserName = this.getAttribute('data-user-name');
-      
-      loadConversation(activeUserId, activeUserType, activeUserName);
-    });
-  });
-
-  // Load conversation messages
-  function loadConversation(userId, userType, userName) {
-    fetch('admin_message.php', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/x-www-form-urlencoded'},
-      body: `action=get_messages&user_id=${userId}&user_type=${userType}`
-    })
-    .then(res => res.json())
-    .then(data => {
-      if (data.success) {
-        displayMessages(data.messages, userName, userType);
-      }
-    });
-  }
-
-  // Display messages in chat area
-  function displayMessages(messages, userName, userType) {
-    const messageArea = document.getElementById('messageArea');
-    let messagesHTML = '';
-    
-    messages.forEach(msg => {
-      const isSent = (msg.sender_type === 'admin');
-      const time = new Date(msg.created_at).toLocaleTimeString('en-US', {hour: '2-digit', minute: '2-digit'});
-      messagesHTML += `
-        <div class="message-bubble ${isSent ? 'sent' : 'received'}">
-          ${msg.message}
-          <div class="message-time">${time}</div>
-        </div>
-      `;
-    });
-    
-    messageArea.innerHTML = `
-      <div class="message-header">
-        <div class="d-flex align-items-center">
-          <img src="logo.png" alt="User" class="rounded-circle me-2" width="40" height="40">
-          <div>
-            <h6 class="mb-0">${userName}</h6>
-            <small class="text-muted">${userType.charAt(0).toUpperCase() + userType.slice(1)}</small>
-          </div>
-        </div>
+<?php else: ?>
+<div class="card chat<?= $current && isset($_GET['with']) ? ' has-thread' : '' ?>">
+  <div class="chat-list">
+    <div class="toolbar"><div class="input-icon"><i class="bi bi-search"></i><input type="search" class="form-control form-control-sm" id="threadFind" placeholder="Search conversations" aria-label="Search conversations"></div>
+      <button type="button" class="btn btn-primary btn-sm btn-icon" data-bs-toggle="modal" data-bs-target="#newChat" aria-label="New conversation" title="New conversation"><i class="bi bi-pencil-square"></i></button></div>
+    <div class="pick-list" id="threadList">
+      <?php foreach ($threads as $t): ?>
+        <a class="pick<?= $t['key'] === $with ? ' active' : '' ?>" href="?with=<?= $t['key'] ?>" data-name="<?= e(strtolower($t['name'])) ?>">
+          <span class="d-flex align-items-center gap-2 min-w-0"><?= avatar($t['name'], 'sm') ?>
+            <span class="min-w-0"><b class="truncate d-block"><?= e($t['name']) ?></b><span class="small text-3 truncate d-block"><?= $t['mine'] ? 'You: ' : '' ?><?= e(mb_strimwidth($t['text'], 0, 46, '…')) ?></span></span></span>
+          <span class="text-end small text-3 text-nowrap"><?= e(time_ago($t['at'])) ?><?= $t['unread'] ? '<br><span class="badge-count">' . $t['unread'] . '</span>' : '' ?></span>
+        </a>
+      <?php endforeach; ?>
+      <?php if (!$threads) echo empty_state('bi-chat-dots', 'No conversations yet', 'Start one with the pencil button.'); ?>
+    </div>
+  </div>
+  <div class="chat-main">
+    <?php if ($current): ?>
+      <div class="chat-head"><a class="btn btn-ghost btn-sm btn-icon d-md-none" href="admin_message.php" aria-label="Back to conversations"><i class="bi bi-arrow-left"></i></a>
+        <?= avatar($current['name']) ?><div class="min-w-0"><div class="fw-600 truncate"><?= e($current['name']) ?></div><div class="small text-3"><?= ucfirst($current['type']) ?> · <?= e($current['sub']) ?></div></div></div>
+      <div class="chat-body" id="thread" tabindex="0" aria-label="Message history" aria-live="polite" data-with="<?= e($with) ?>" data-last="<?= (int) ($messages ? end($messages)['message_id'] : 0) ?>">
+        <?php foreach ($messages as $x): $mine = $x['sender_type'] === 'admin'; ?>
+          <div class="bubble<?= $mine ? ' me' : '' ?>"><?php if ($x['subject']): ?><b><?= e($x['subject']) ?></b><?php endif; ?><?= nl2br(e($x['message'])) ?><time datetime="<?= e($x['created_at']) ?>"><?= nice_date($x['created_at'], 'd M, H:i') ?></time></div>
+        <?php endforeach; ?>
+        <?php if (!$messages): ?><div class="empty" id="threadEmpty"><i class="bi bi-chat"></i><b>No messages yet</b><p>Say hello to <?= e($current['name']) ?>.</p></div><?php endif; ?>
       </div>
-      <div class="message-body" id="messageBody">${messagesHTML}</div>
-      <div class="message-footer">
-        <div class="input-group">
-          <input type="text" class="form-control" id="messageInput" placeholder="Type your message...">
-          <button class="btn btn-primary" id="sendButton" type="button"><i class="bi bi-send"></i></button>
-        </div>
-      </div>
-    `;
-    
-    document.getElementById('messageBody').scrollTop = document.getElementById('messageBody').scrollHeight;
-    document.getElementById('sendButton').addEventListener('click', sendMessage);
-    document.getElementById('messageInput').addEventListener('keypress', e => {
-      if (e.key === 'Enter') sendMessage();
-    });
-  }
+      <form class="chat-form" method="POST" action="admin_message.php" id="chatForm">
+        <input type="hidden" name="do" value="send"><input type="hidden" name="with" value="<?= e($with) ?>">
+        <label class="visually-hidden" for="chatText">Message</label>
+        <textarea class="form-control" id="chatText" name="message" rows="1" maxlength="2000" placeholder="Write a message. Enter sends, Shift+Enter adds a line." required></textarea>
+        <button class="btn btn-primary"><i class="bi bi-send"></i><span class="d-none d-sm-inline">Send</span></button>
+      </form>
+    <?php else: ?>
+      <?= empty_state('bi-chat-square-text', 'Pick a conversation', 'Choose one from the list or start a new one.', '<button type="button" class="btn btn-primary btn-sm" data-bs-toggle="modal" data-bs-target="#newChat">New conversation</button>') ?>
+    <?php endif; ?>
+  </div>
+</div>
 
-  // Send message
-  function sendMessage() {
-    const input = document.getElementById('messageInput');
-    const message = input.value.trim();
-    
-    if (!message || !activeUserId) return;
-    
-    fetch('admin_message.php', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/x-www-form-urlencoded'},
-      body: `action=send_message&receiver_id=${activeUserId}&receiver_type=${activeUserType}&message=${encodeURIComponent(message)}`
-    })
-    .then(res => res.json())
-    .then(data => {
-      if (data.success) {
-        input.value = '';
-        loadConversation(activeUserId, activeUserType, activeUserName);
-      }
-    });
-  }
-
-  // Load users when recipient type changes
-  document.getElementById('recipientType').addEventListener('change', function() {
-    const userType = this.value;
-    const select = document.getElementById('recipientSelect');
-    
-    if (!userType) {
-      select.innerHTML = '<option value="">Select a recipient</option>';
-      return;
-    }
-    
-    select.innerHTML = '<option value="">Loading...</option>';
-    console.log('Loading users for type:', userType);
-    
-    fetch('admin_message.php', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/x-www-form-urlencoded'},
-      body: `action=get_users&user_type=${userType}`
-    })
-    .then(res => res.json())
-    .then(data => {
-      console.log('Users loaded:', data);
-      if (data.success && data.users.length > 0) {
-        select.innerHTML = '<option value="">Select a recipient</option>';
-        data.users.forEach(user => {
-          select.innerHTML += `<option value="${user.id}">${user.name}</option>`;
-        });
-      } else {
-        select.innerHTML = '<option value="">No users found</option>';
-      }
-    })
-    .catch(err => {
-      console.error('Error loading users:', err);
-      select.innerHTML = '<option value="">Error loading users</option>';
-    });
-  });
-
-  // Send new message
-  document.getElementById('sendNewMessage').addEventListener('click', function() {
-    const receiverId = document.getElementById('recipientSelect').value;
-    const receiverType = document.getElementById('recipientType').value;
-    const subject = document.getElementById('messageSubject').value;
-    const message = document.getElementById('messageContent').value;
-    
-    if (!receiverId || !message) {
-      alert('Please select a recipient and enter a message');
-      return;
-    }
-    
-    fetch('admin_message.php', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/x-www-form-urlencoded'},
-      body: `action=send_message&receiver_id=${receiverId}&receiver_type=${receiverType}&subject=${encodeURIComponent(subject)}&message=${encodeURIComponent(message)}`
-    })
-    .then(res => res.json())
-    .then(data => {
-      if (data.success) {
-        alert('Message sent successfully!');
-        bootstrap.Modal.getInstance(document.getElementById('newMessageModal')).hide();
-        document.getElementById('newMessageForm').reset();
-        location.reload();
-      }
-    });
-  });
-
-  // Search functionality
-  document.getElementById('searchToggleButton').addEventListener('click', function() {
-    const container = document.getElementById('searchContainer');
-    container.style.display = container.style.display === 'block' ? 'none' : 'block';
-    if (container.style.display === 'block') document.getElementById('searchInput').focus();
-  });
-
-  document.getElementById('searchInput').addEventListener('input', function() {
-    const term = this.value.toLowerCase();
-    document.querySelectorAll('.conversation-item').forEach(item => {
-      const text = item.getAttribute('data-search-text');
-      item.style.display = text.includes(term) ? '' : 'none';
-    });
-  });
-
-  document.getElementById('clearSearchButton').addEventListener('click', function() {
-    document.getElementById('searchInput').value = '';
-    document.querySelectorAll('.conversation-item').forEach(item => item.style.display = '');
-  });
-</script>
-</body>
-</html>
+<div class="modal fade" id="newChat" tabindex="-1" aria-labelledby="newChatTitle" aria-hidden="true"><div class="modal-dialog modal-dialog-centered modal-dialog-scrollable"><div class="modal-content">
+  <div class="modal-header"><h2 class="modal-title" id="newChatTitle">New conversation</h2><button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button></div>
+  <div class="modal-body">
+    <div class="input-icon mb-2"><i class="bi bi-search"></i><input type="search" class="form-control" id="peopleFind" placeholder="Search students and faculty" aria-label="Search people"></div>
+    <div class="pick-list" id="peopleList">
+      <?php foreach ($people as $p): ?>
+        <a class="pick" href="?with=<?= $p['type'] . '-' . (int) $p['id'] ?>" data-name="<?= e(strtolower($p['name'] . ' ' . $p['sub'])) ?>">
+          <span class="d-flex align-items-center gap-2 min-w-0"><?= avatar($p['name'], 'sm') ?><span class="min-w-0"><b class="truncate d-block"><?= e($p['name']) ?></b><span class="small text-3"><?= e($p['sub']) ?></span></span></span>
+          <span class="chip plain"><?= ucfirst($p['type']) ?></span></a>
+      <?php endforeach; ?>
+    </div>
+  </div>
+</div></div></div>
+<?php endif; ?>
+<?php portal_footer($tab === 'chat' ? ['assets/js/chat.js'] : []);

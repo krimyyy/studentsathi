@@ -22,24 +22,57 @@ if (session_status() === PHP_SESSION_NONE && PHP_SAPI !== 'cli') {
 // ---------------------------------------------------------------- errors
 // Database errors are shown as a short friendly page. The technical message is
 // written to the PHP error log and never shown to the visitor.
+/** True when the request is for a JSON endpoint in /api. */
+function is_api(): bool
+{
+    return strpos(str_replace('\\', '/', $_SERVER['SCRIPT_NAME'] ?? ''), '/api/') !== false;
+}
+
+/** Send JSON and stop. */
+function json_out($data, int $code = 200): void
+{
+    if (!headers_sent()) {
+        http_response_code($code);
+        header('Content-Type: application/json; charset=utf-8');
+        header('Cache-Control: no-store');
+    }
+    echo json_encode($data, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+    exit;
+}
+
+/** A small full-page message in the portal style (errors, access denied). JSON for /api requests. */
+function stop_page(int $code, string $title, string $text, string $href = '', string $label = ''): void
+{
+    if (is_api()) {
+        json_out(['ok' => false, 'error' => $text], $code);
+    }
+    if (!headers_sent()) {
+        http_response_code($code);
+    }
+    $link = $href !== '' ? '<a class="btn btn-primary" href="' . e($href) . '">' . e($label) . '</a>'
+                         : '<a class="btn btn-primary" href="javascript:history.back()">Go back</a>';
+    echo '<!DOCTYPE html><html lang="en" data-bs-theme="dark"><head><meta charset="utf-8">'
+       . '<meta name="viewport" content="width=device-width, initial-scale=1"><title>' . e($title) . ' | StudentSathi</title>'
+       . '<script>try{document.documentElement.setAttribute("data-bs-theme",localStorage.getItem("ss-theme")||"dark")}catch(e){}</script>'
+       . '<link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet">'
+       . '<link href="assets/css/app.css" rel="stylesheet"></head><body class="stop-page"><main class="stop-card">'
+       . '<div class="stop-code">' . $code . '</div><h1>' . e($title) . '</h1><p>' . e($text) . '</p>' . $link . '</main></body></html>';
+    exit;
+}
+
 set_exception_handler(function (Throwable $ex) {
     error_log('StudentSathi: ' . $ex->getMessage() . ' in ' . $ex->getFile() . ':' . $ex->getLine());
     $duplicate = $ex instanceof mysqli_sql_exception && $ex->getCode() === 1062;
-    $text = $duplicate ? 'A record with the same email or details already exists.'
-                       : 'Something went wrong while saving or loading data. Please try again.';
-    if (!headers_sent()) {
-        http_response_code($duplicate ? 409 : 500);
-    }
-    echo '<!DOCTYPE html><meta charset="utf-8"><title>StudentSathi</title>
-          <div style="font-family:Segoe UI,sans-serif;max-width:480px;margin:15vh auto;text-align:center">
-          <h2>' . ($duplicate ? 'Already exists' : 'Something went wrong') . '</h2><p>' . $text . '</p>
-          <p><a href="javascript:history.back()">Go back</a></p></div>';
+    stop_page($duplicate ? 409 : 500, $duplicate ? 'Already exists' : 'Something went wrong',
+        $duplicate ? 'A record with the same email or details already exists.'
+                   : 'Something went wrong while saving or loading data. Please try again.');
 });
 
 // ---------------------------------------------------------------- database
 mysqli_report(MYSQLI_REPORT_ERROR | MYSQLI_REPORT_STRICT);
 $conn = new mysqli(DB_HOST, DB_USER, DB_PASS, DB_NAME);
 $conn->set_charset('utf8mb4');
+$conn->query("SET time_zone = '" . date('P') . "'");   // PHP and MySQL agree on what "today" is
 
 /** Run a prepared statement with bound parameters (this is what prevents SQL injection). */
 function q(string $sql, array $params = [])
@@ -85,10 +118,14 @@ function redirect(string $to): void
     exit;
 }
 
-function flash(?string $message = null, string $type = 'success')
+/**
+ * One-time message shown as a toast on the next page.
+ * $secret is for a temporary password: it is shown once, in a box that is easy to copy, and the toast stays open.
+ */
+function flash(?string $message = null, string $type = 'success', string $secret = '')
 {
     if ($message !== null) {
-        $_SESSION['portal_flash'] = ['msg' => $message, 'type' => $type];
+        $_SESSION['portal_flash'] = ['msg' => $message, 'type' => $type, 'secret' => $secret];
         return null;
     }
     $f = $_SESSION['portal_flash'] ?? null;
@@ -113,8 +150,7 @@ function csrf_field(): string
 /** Tags for <head>: assets/js/csrf.js reads the token and adds it to every form and fetch() call. */
 function csrf_head(): string
 {
-    return '<meta name="csrf-token" content="' . csrf_token() . '">' . "\n" . '  <script src="assets/js/csrf.js"></script>' . "\n"
-         . '  <link href="assets/css/responsive.css" rel="stylesheet">' . "\n" . '  <script src="assets/js/nav.js"></script>';
+    return '<meta name="csrf-token" content="' . csrf_token() . '">' . "\n" . '  <script src="assets/js/csrf.js"></script>';
 }
 
 function csrf_ok(): bool
@@ -126,8 +162,7 @@ function csrf_ok(): bool
 function require_csrf(): void
 {
     if (!csrf_ok()) {
-        http_response_code(419);
-        exit('Your session expired or the request was not sent from this site. Go back, refresh the page and try again.');
+        stop_page(419, 'Request expired', 'Your session expired or the request was not sent from this site. Go back, refresh the page and try again.');
     }
 }
 
@@ -140,14 +175,15 @@ const PERMISSIONS = [
     'admin' => [
         'institutes.manage', 'courses.manage', 'students.manage', 'faculty.manage',
         'analytics.view', 'announcements.post', 'messages.send', 'backup.download', 'activity.view',
+        'students.import', 'students.export',
     ],
     'faculty' => [
         'courses.view_assigned', 'students.view_enrolled', 'attendance.mark',
-        'assignments.manage', 'submissions.grade', 'announcements.view',
+        'assignments.manage', 'submissions.grade', 'announcements.view', 'messages.reply',
     ],
     'student' => [
         'courses.view_enrolled', 'attendance.view_own', 'assignments.submit',
-        'grades.view_own', 'announcements.view',
+        'grades.view_own', 'announcements.view', 'messages.reply',
     ],
 ];
 
@@ -171,33 +207,36 @@ function can(string $permission): bool
  */
 function require_role(string ...$roles): void
 {
+    $api = is_api();
     if (!current_user_id()) {
-        redirect('login.php');
+        $api ? json_out(['ok' => false, 'error' => 'Please sign in again.'], 401) : redirect('login.php');
     }
     if (time() - ($_SESSION['last_seen'] ?? 0) > SESSION_TIMEOUT) {
         $_SESSION = [];
         session_destroy();
-        redirect('login.php?expired=1');
+        $api ? json_out(['ok' => false, 'error' => 'You were signed out after a period of inactivity.'], 401) : redirect('login.php?expired=1');
     }
     $_SESSION['last_seen'] = time();
 
     if (!in_array(current_role(), $roles, true)) {
         log_activity('Blocked: tried to open ' . basename($_SERVER['SCRIPT_NAME']));
-        http_response_code(403);
-        $home = HOME_PAGE[current_role()] ?? 'login.php';
-        exit('<!DOCTYPE html><meta charset="utf-8"><title>Access denied</title>
-              <div style="font-family:Segoe UI,sans-serif;max-width:480px;margin:15vh auto;text-align:center">
-              <h2>Access denied</h2><p>Your account (' . e(current_role()) . ') is not allowed to open this page.</p>
-              <p><a href="' . e($home) . '">Back to my dashboard</a></p></div>');
+        // Every attempt is logged; admins get at most one notification per person every ten minutes.
+        if (time() - ($_SESSION['block_notice'] ?? 0) > 600) {
+            $_SESSION['block_notice'] = time();
+            notify_admins('security', 'system', 'Blocked access attempt',
+                current_name() . ' (' . current_role() . ') tried to open ' . basename($_SERVER['SCRIPT_NAME']) . '.', 'admin_activity.php?kind=blocked');
+        }
+        stop_page(403, 'Access denied', 'Your account (' . current_role() . ') is not allowed to open this page.',
+            HOME_PAGE[current_role()] ?? 'login.php', 'Back to my dashboard');
     }
 
-    if ($_SERVER['REQUEST_METHOD'] === 'POST' || isset($_GET['action'])) {
+    if ($_SERVER['REQUEST_METHOD'] !== 'GET' || isset($_GET['action'])) {
         require_csrf();
     }
 
     // Accounts created by an admin start with a temporary password that must be replaced first.
     if (!empty($_SESSION['must_change_password']) && basename($_SERVER['SCRIPT_NAME']) !== 'account.php') {
-        redirect('account.php');
+        $api ? json_out(['ok' => false, 'error' => 'Set your own password first.'], 403) : redirect('account.php');
     }
 }
 
@@ -208,8 +247,7 @@ function faculty_course(int $facultyId, int $courseId): array
                    WHERE fc.faculty_id = ? AND c.course_id = ?', [$facultyId, $courseId]);
     if (!$course) {
         log_activity('Blocked: course #' . $courseId . ' is not assigned to this faculty member');
-        http_response_code(403);
-        exit('This course is not assigned to you.');
+        stop_page(403, 'Not your course', 'This course is not assigned to you.', 'faculty_dashboard.php', 'Back to my dashboard');
     }
     return $course;
 }
@@ -217,8 +255,7 @@ function faculty_course(int $facultyId, int $courseId): array
 function require_permission(string $permission): void
 {
     if (!can($permission)) {
-        http_response_code(403);
-        exit('You do not have permission for this action.');
+        stop_page(403, 'Access denied', 'You do not have permission for this action.');
     }
 }
 
@@ -253,4 +290,42 @@ function log_activity(string $activity): void
     $type = ucfirst(current_role()) ?: null;
     q('INSERT INTO activity_log (activity, user_type, user_id, ip) VALUES (?, ?, ?, ?)',
       [mb_substr($activity, 0, 500), $type, current_user_id() ?: null, $_SERVER['REMOTE_ADDR'] ?? '']);
+}
+
+// ---------------------------------------------------------------- notifications
+/** Add one entry to a person's notification centre. */
+function notify(int $userId, string $type, string $title, string $body = '', string $link = ''): void
+{
+    if ($userId <= 0) {
+        return;
+    }
+    q('INSERT INTO notifications (user_id, type, title, body, link) VALUES (?, ?, ?, ?, ?)',
+      [$userId, $type, mb_substr($title, 0, 160), mb_substr($body, 0, 400), mb_substr($link, 0, 255)]);
+}
+
+/** Notify every admin who has not switched this kind of notice off in Settings. */
+function notify_admins(string $prefKey, string $type, string $title, string $body = '', string $link = ''): void
+{
+    foreach (rows('SELECT user_id, notification_prefs FROM users WHERE role = "admin"') as $a) {
+        $prefs = json_decode($a['notification_prefs'] ?? '', true) ?: [];
+        if (($prefs[$prefKey] ?? 1) && (int) $a['user_id'] !== current_user_id()) {
+            notify((int) $a['user_id'], $type, $title, $body, $link);
+        }
+    }
+}
+
+/** A display preference of the signed-in user (date format, rows per page). */
+function pref(string $key, $default = null)
+{
+    return $_SESSION['prefs'][$key] ?? $default;
+}
+
+function load_prefs(?string $json): void
+{
+    $p = json_decode($json ?? '', true) ?: [];
+    $formats = ['d M Y', 'd/m/Y', 'Y-m-d', 'M d, Y'];
+    $_SESSION['prefs'] = [
+        'date_format' => in_array($p['date_format'] ?? '', $formats, true) ? $p['date_format'] : 'd M Y',
+        'rows'        => in_array((int) ($p['records_per_page'] ?? 0), [10, 25, 50], true) ? (int) $p['records_per_page'] : ROWS_PER_PAGE,
+    ];
 }

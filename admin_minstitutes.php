@@ -1,325 +1,105 @@
 <?php
+// Admin: institutes. Deleting is a POST with a CSRF token (the old page used a plain link).
 require_once __DIR__ . '/includes/auth.php';
-require_role('admin');          // only signed-in admins can open this page
+require_once __DIR__ . '/includes/layout.php';
+require_role('admin');
+require_permission('institutes.manage');
 
-$admin_id = current_user_id();
-
-$message = '';
-$message_type = 'info';
-
-if (isset($_SESSION['message'])) {
-    $message = $_SESSION['message'];
-    $message_type = $_SESSION['message_type'] ?? 'info';
-    unset($_SESSION['message']);
-    unset($_SESSION['message_type']);
-}
-
-// Handle add institute
-if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['action']) && $_POST['action'] == 'add_institute') {
-    $stmt = $conn->prepare("INSERT INTO institutes (name, address, contact) VALUES (?, ?, ?)");
-    $stmt->bind_param("sss", $_POST['instituteName'], $_POST['instituteAddress'], $_POST['instituteContact']);
-    if ($stmt->execute()) {
-        $_SESSION['message'] = "Institute added successfully!";
-        $_SESSION['message_type'] = "success";
-    } else {
-        $_SESSION['message'] = "Error adding institute: " . $stmt->error;
-        $_SESSION['message_type'] = "error";
+if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    $do = post('do');
+    $id = (int) post('institute_id');
+    if ($do === 'create' || $do === 'update') {
+        $name = post('name', 150);
+        if (mb_strlen($name) < 3) {
+            flash('The institute name must be at least 3 characters.', 'error');
+        } elseif (scalar('SELECT 1 FROM institutes WHERE name = ? AND institute_id <> ?', [$name, $do === 'update' ? $id : 0])) {
+            flash('An institute with this name already exists.', 'error');
+        } elseif ($do === 'create') {
+            q('INSERT INTO institutes (name, address, contact) VALUES (?, ?, ?)', [$name, post('address', 255), post('contact', 100)]);
+            log_activity('Added institute ' . $name);
+            flash('Institute added.');
+        } else {
+            q('UPDATE institutes SET name = ?, address = ?, contact = ? WHERE institute_id = ?', [$name, post('address', 255), post('contact', 100), $id]);
+            log_activity('Edited institute ' . $name);
+            flash('Institute updated.');
+        }
+    } elseif ($do === 'delete') {
+        $i = one('SELECT name, (SELECT COUNT(*) FROM courses c WHERE c.institute_id = i.institute_id) AS courses FROM institutes i WHERE institute_id = ?', [$id]);
+        if ($i && $i['courses'] > 0) {
+            flash("{$i['name']} still has {$i['courses']} courses. Delete or move them first, so attendance and marks are not lost by accident.", 'error');
+        } elseif ($i) {
+            q('DELETE FROM institutes WHERE institute_id = ?', [$id]);
+            log_activity('Deleted institute ' . $i['name']);
+            flash('Institute deleted.');
+        }
     }
-    $stmt->close();
-    header("Location: admin_minstitutes.php");
-    exit();
+    redirect('admin_minstitutes.php');
 }
 
-// Handle delete
-if (isset($_GET['action']) && $_GET['action'] == 'delete' && isset($_GET['id'])) {
-    $inst_id = $_GET['id'];
-    $stmt = $conn->prepare("DELETE FROM institutes WHERE institute_id = ?");
-    $stmt->bind_param("i", $inst_id);
-    if ($stmt->execute()) {
-        $_SESSION['message'] = "Institute deleted successfully!";
-        $_SESSION['message_type'] = "success";
-    } else {
-        $_SESSION['message'] = "Error deleting institute: " . $stmt->error;
-        $_SESSION['message_type'] = "error";
-    }
-    $stmt->close();
-    header("Location: admin_minstitutes.php");
-    exit();
-}
+$institutes = rows(
+    'SELECT i.*,
+        (SELECT COUNT(*) FROM courses c WHERE c.institute_id = i.institute_id) AS courses,
+        (SELECT COUNT(*) FROM faculty f WHERE f.institute_id = i.institute_id) AS faculty,
+        (SELECT COUNT(*) FROM student s WHERE s.institute_id = i.institute_id) AS students,
+        (SELECT ROUND(100 * SUM(a.status <> "Absent") / COUNT(*)) FROM attendance a JOIN courses c ON c.course_id = a.course_id WHERE c.institute_id = i.institute_id) AS attendance
+     FROM institutes i ORDER BY i.name');
 
-// Handle edit
-if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['action']) && $_POST['action'] == 'edit_institute') {
-    $inst_id = $_POST['institute_id'];
-    $stmt = $conn->prepare("UPDATE institutes SET name = ?, address = ?, contact = ? WHERE institute_id = ?");
-    $stmt->bind_param("sssi", $_POST['instituteName'], $_POST['instituteAddress'], $_POST['instituteContact'], $inst_id);
-    if ($stmt->execute()) {
-        $_SESSION['message'] = "Institute updated successfully!";
-        $_SESSION['message_type'] = "success";
-    } else {
-        $_SESSION['message'] = "Error updating institute: " . $stmt->error;
-        $_SESSION['message_type'] = "error";
-    }
-    $stmt->close();
-    header("Location: admin_minstitutes.php");
-    exit();
-}
-
-$institutes_result = $conn->query("SELECT * FROM institutes ORDER BY institute_id ASC");
+portal_header('Institutes', '', count($institutes) . ' institutes');
 ?>
-<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
-  <title>Manage Institutes | StudentSathi</title>
-  <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet"/>
-  <link href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.10.5/font/bootstrap-icons.css" rel="stylesheet"/>
-  <style>
-    :root {
-      --sidebar-bg: #001f3f;
-      --sidebar-active: #0d3c91;
-      --primary-blue: #00bfff;
-    }
-    body { 
-      font-family: 'Segoe UI', sans-serif; 
-      background-color: #f4f6f9;
-      overflow-x: hidden;
-      height: 100vh;
-      margin: 0;
-    }
-    .sidebar { 
-      height: 100vh; 
-      background-color: var(--sidebar-bg); 
-      color: white; 
-      padding: 15px 0;
-      position: fixed; 
-      width: 220px; 
-    }
-    .sidebar a { 
-      color: white; 
-      padding: 10px 15px; 
-      display: block; 
-      text-decoration: none; 
-      transition: all 0.3s;
-      font-size: 0.85rem;
-    }
-    .sidebar a:hover, .sidebar a.active { 
-      background-color: var(--sidebar-active); 
-      border-left: 4px solid var(--primary-blue); 
-      padding-left: 11px;
-    }
-    .main-content { 
-      margin-left: 220px;
-      padding: 15px;
-      height: 100vh;
-      overflow-y: auto;
-    }
-    .topbar { 
-      background-color: #ffffff; 
-      padding: 8px 15px; 
-      box-shadow: 0 1px 3px rgba(0,0,0,0.05);
-      position: sticky;
-      top: 0;
-      z-index: 1000;
-    }
-    .table-responsive {
-      border-radius: 8px;
-      overflow: hidden;
-    }
-    .table th {
-      font-size: 0.75rem;
-      text-transform: uppercase;
-      letter-spacing: 0.5px;
-      background-color: #f8f9fa;
-    }
-    .table td {
-      font-size: 0.85rem;
-      vertical-align: middle;
-    }
-    .card.shadow-sm {
-      min-height: 530px;
-    }
-  </style>
-  <?= csrf_head() ?>
-</head>
-<body>
-<div class="sidebar d-flex flex-column">
-  <div>
-    <div class="text-center mb-3">
-      <a href="home.html" style="text-decoration: none; color: inherit;">
-        <img src="logo.png" alt="Logo" width="35" style="cursor: pointer;">
-        <h5 class="mt-2 mb-0 fs-6">StudentSathi</h5>
-        <p class="small text-muted mb-0">Admin Panel</p>
-      </a>
-    </div>
-    <a href="admin_dashboard.php"><i class="bi bi-speedometer2 me-2"></i> Dashboard</a>
-    <a href="admin_minstitutes.php" class="active"><i class="bi bi-bank me-2"></i> Manage Institutes</a>
-    <a href="admin_mcourses.php"><i class="bi bi-book me-2"></i> Manage Courses</a>
-    <a href="admin_mstudents.php"><i class="bi bi-people-fill me-2"></i> Manage Students</a>
-    <a href="admin_mfaculty.php"><i class="bi bi-person-video3 me-2"></i> Manage Faculty</a>
-    <a href="admin_allocation.php"><i class="bi bi-diagram-3 me-2"></i> Course Allocation</a>
-    <a href="admin_activity.php"><i class="bi bi-shield-check me-2"></i> Activity Log</a>
-    <a href="admin_analytics.php"><i class="bi bi-bar-chart-fill me-2"></i> Analytics</a>
-    <a href="admin_message.php"><i class="bi bi-envelope-fill me-2"></i> Messages</a>
-    <a href="admin_settings.php"><i class="bi bi-gear-fill me-2"></i> Settings</a>
-  </div>
-  <div class="mt-auto">
-    <a href="logout.php" class="logout-btn text-center d-block">
-      <i class="bi bi-box-arrow-right me-2"></i> Logout
-    </a>
-  </div>
+<div class="page-head">
+  <div class="input-icon" style="max-width:320px;flex:1"><i class="bi bi-search"></i><input type="search" class="form-control" id="instSearch" placeholder="Search institutes" aria-label="Search institutes" value="<?= e($_GET['q'] ?? '') ?>"></div>
+  <button type="button" class="btn btn-primary" data-new data-target="#instModal"><i class="bi bi-plus-lg"></i>Add institute</button>
 </div>
 
-<div class="main-content">
-  <div class="topbar d-flex justify-content-between align-items-center mb-3">
-    <div class="d-flex align-items-center gap-2">
-      <h4 class="fw-bold m-0 text-primary fs-6">
-        <i class="bi bi-bank me-1"></i>Manage Institutes
-      </h4>
-    </div>
-  </div>
-
-  <div class="card shadow-sm mb-3">
-    <div class="card-body">
-      <div class="d-flex justify-content-between align-items-center mb-3">
-        <h5 class="card-title mb-0 fs-6">Educational Institutes</h5>
-        <button class="btn btn-primary btn-sm" data-bs-toggle="modal" data-bs-target="#addInstituteModal">
-          <i class="bi bi-plus-lg me-1"></i> Add Institute
-        </button>
+<div class="row g-3" id="instGrid">
+<?php foreach ($institutes as $i):
+    $edit = ['institute_id' => (int) $i['institute_id'], 'name' => $i['name'], 'address' => $i['address'], 'contact' => $i['contact']]; ?>
+  <div class="col-md-6 col-xl-4" data-name="<?= e(strtolower($i['name'] . ' ' . $i['address'])) ?>">
+    <div class="card h-100"><div class="card-body d-flex flex-column">
+      <div class="d-flex align-items-start gap-3 mb-3">
+        <?= avatar($i['name'], 'lg') ?>
+        <div class="min-w-0 flex-grow-1"><h2 class="h6 mb-1"><?= e($i['name']) ?></h2>
+          <div class="small text-3"><i class="bi bi-geo-alt"></i> <?= e($i['address'] ?: 'No address') ?></div>
+          <div class="small text-3"><i class="bi bi-telephone"></i> <?= e($i['contact'] ?: 'No contact') ?></div></div>
       </div>
-      
-      <div class="table-responsive">
-        <table class="table table-hover">
-          <thead>
-            <tr>
-              <th scope="col">ID</th>
-              <th scope="col">Name</th>
-              <th scope="col">Address</th>
-              <th scope="col">Contact</th>
-              <th scope="col">Actions</th>
-            </tr>
-          </thead>
-          <tbody>
-            <?php 
-            if ($institutes_result && $institutes_result->num_rows > 0):
-              while($inst = $institutes_result->fetch_assoc()): 
-            ?>
-            <tr>
-              <td><?php echo $inst['institute_id']; ?></td>
-              <td><?php echo htmlspecialchars($inst['name']); ?></td>
-              <td><?php echo htmlspecialchars($inst['address']); ?></td>
-              <td><?php echo htmlspecialchars($inst['contact']); ?></td>
-              <td>
-                <button class="btn btn-sm btn-outline-secondary" title="Edit"
-                        onclick="editInstitute(<?php echo $inst['institute_id']; ?>, '<?php echo htmlspecialchars($inst['name'], ENT_QUOTES); ?>', '<?php echo htmlspecialchars($inst['address'], ENT_QUOTES); ?>', '<?php echo htmlspecialchars($inst['contact'], ENT_QUOTES); ?>')">
-                  <i class="bi bi-pencil"></i>
-                </button>
-                <a href="?action=delete&id=<?php echo (int) $inst['institute_id']; ?>&csrf=<?php echo csrf_token(); ?>" class="btn btn-sm btn-outline-danger" title="Delete" onclick="return confirm('Are you sure you want to delete this institute?')">
-                  <i class="bi bi-trash"></i>
-                </a>
-              </td>
-            </tr>
-            <?php 
-              endwhile;
-            else:
-            ?>
-            <tr>
-              <td colspan="5" class="text-center text-muted">No institutes found</td>
-            </tr>
-            <?php endif; ?>
-          </tbody>
-        </table>
+      <div class="d-flex gap-2 mb-3">
+        <a class="mini-stat" href="admin_mcourses.php?q=<?= urlencode($i['name']) ?>"><b><?= (int) $i['courses'] ?></b><span>Courses</span></a>
+        <a class="mini-stat" href="admin_mfaculty.php?q=<?= urlencode($i['name']) ?>"><b><?= (int) $i['faculty'] ?></b><span>Faculty</span></a>
+        <a class="mini-stat" href="admin_mstudents.php"><b><?= (int) $i['students'] ?></b><span>Students</span></a>
       </div>
-    </div>
+      <div class="mb-3"><div class="small text-3 mb-1">Attendance across its courses</div><?= $i['attendance'] === null ? '<span class="text-3 small">No classes marked yet</span>' : meter((int) $i['attendance']) ?></div>
+      <div class="d-flex gap-2 mt-auto">
+        <button type="button" class="btn btn-ghost btn-sm flex-grow-1" data-edit="<?= e(json_encode($edit)) ?>" data-target="#instModal"><i class="bi bi-pencil"></i>Edit</button>
+        <a class="btn btn-ghost btn-sm flex-grow-1" href="admin_analytics.php?institute=<?= (int) $i['institute_id'] ?>"><i class="bi bi-graph-up"></i>Analytics</a>
+        <form method="POST" data-confirm="Delete <?= e($i['name']) ?>? This cannot be undone.">
+          <input type="hidden" name="do" value="delete"><input type="hidden" name="institute_id" value="<?= (int) $i['institute_id'] ?>">
+          <button class="btn btn-outline-danger btn-sm btn-icon" aria-label="Delete <?= e($i['name']) ?>"><i class="bi bi-trash3"></i></button></form>
+      </div>
+    </div></div>
   </div>
+<?php endforeach; ?>
 </div>
+<div class="card mt-3" id="instEmpty" <?= $institutes ? 'hidden' : '' ?>><div class="card-body"><?= empty_state('bi-building', 'No institutes found', 'Add an institute, or clear the search.') ?></div></div>
 
-<!-- Add Institute Modal -->
-<div class="modal fade" id="addInstituteModal" tabindex="-1">
-  <div class="modal-dialog">
-    <div class="modal-content">
-      <form method="POST" action="admin_minstitutes.php">
-        <input type="hidden" name="action" value="add_institute">
-        <div class="modal-header">
-          <h5 class="modal-title">Add New Institute</h5>
-          <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
-        </div>
-        <div class="modal-body">
-          <div class="mb-3">
-            <label class="form-label">Institute Name</label>
-            <input type="text" class="form-control" name="instituteName" required>
-          </div>
-          <div class="mb-3">
-            <label class="form-label">Address</label>
-            <textarea class="form-control" name="instituteAddress" rows="2" required></textarea>
-          </div>
-          <div class="mb-3">
-            <label class="form-label">Contact</label>
-            <input type="text" class="form-control" name="instituteContact" required placeholder="Phone or Email">
-          </div>
-        </div>
-        <div class="modal-footer">
-          <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
-          <button type="submit" class="btn btn-primary">Add Institute</button>
-        </div>
-      </form>
-    </div>
+<div class="modal fade" id="instModal" tabindex="-1" aria-hidden="true" aria-label="Institute form" data-noun="institute" data-open-new><div class="modal-dialog modal-dialog-centered"><form class="modal-content" method="POST" action="admin_minstitutes.php">
+  <div class="modal-header"><h2 class="modal-title">Add institute</h2><button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button></div>
+  <div class="modal-body">
+    <input type="hidden" name="do" value="create"><input type="hidden" name="institute_id" value="">
+    <div class="mb-3"><label class="form-label" for="i_name">Name</label><input class="form-control" id="i_name" name="name" minlength="3" maxlength="150" required></div>
+    <div class="mb-3"><label class="form-label" for="i_addr">Address</label><input class="form-control" id="i_addr" name="address" maxlength="255"></div>
+    <div><label class="form-label" for="i_contact">Contact</label><input class="form-control" id="i_contact" name="contact" maxlength="100" placeholder="Phone or email"></div>
   </div>
-</div>
-
-<!-- Edit Institute Modal -->
-<div class="modal fade" id="editInstituteModal" tabindex="-1">
-  <div class="modal-dialog">
-    <div class="modal-content">
-      <form method="POST" action="admin_minstitutes.php">
-        <input type="hidden" name="action" value="edit_institute">
-        <input type="hidden" name="institute_id" id="editInstituteId">
-        <div class="modal-header">
-          <h5 class="modal-title">Edit Institute</h5>
-          <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
-        </div>
-        <div class="modal-body">
-          <div class="mb-3">
-            <label class="form-label">Institute Name</label>
-            <input type="text" class="form-control" name="instituteName" id="editInstituteName" required>
-          </div>
-          <div class="mb-3">
-            <label class="form-label">Address</label>
-            <textarea class="form-control" name="instituteAddress" id="editInstituteAddress" rows="2" required></textarea>
-          </div>
-          <div class="mb-3">
-            <label class="form-label">Contact</label>
-            <input type="text" class="form-control" name="instituteContact" id="editInstituteContact" required>
-          </div>
-        </div>
-        <div class="modal-footer">
-          <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
-          <button type="submit" class="btn btn-primary">Update Institute</button>
-        </div>
-      </form>
-    </div>
-  </div>
-</div>
-
-<script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/js/bootstrap.bundle.min.js"></script>
+  <div class="modal-footer"><button type="button" class="btn btn-ghost" data-bs-dismiss="modal">Cancel</button><button class="btn btn-primary" data-save>Add institute</button></div>
+</form></div></div>
 <script>
-// Show messages
-const serverMessage = "<?php echo addslashes($message); ?>";
-const messageType = "<?php echo $message_type; ?>";
-if (serverMessage) {
-  if (messageType === 'success') alert('✓ ' + serverMessage);
-  else if (messageType === 'error') alert('✗ ' + serverMessage);
-}
-
-// Edit Institute function
-function editInstitute(id, name, address, contact) {
-  document.getElementById('editInstituteId').value = id;
-  document.getElementById('editInstituteName').value = name;
-  document.getElementById('editInstituteAddress').value = address;
-  document.getElementById('editInstituteContact').value = contact;
-  const modal = new bootstrap.Modal(document.getElementById('editInstituteModal'));
-  modal.show();
-}
+(function () {
+  var box = document.getElementById('instSearch'), cards = document.querySelectorAll('#instGrid > [data-name]'), none = document.getElementById('instEmpty');
+  function run() {
+    var q = box.value.trim().toLowerCase(), shown = 0;
+    cards.forEach(function (c) { c.hidden = q !== '' && c.dataset.name.indexOf(q) === -1; if (!c.hidden) { shown++; } });
+    none.hidden = shown > 0;
+  }
+  box.addEventListener('input', run); run();
+})();
 </script>
-</body>
-</html>
+<?php portal_footer(['assets/js/crud.js']);
