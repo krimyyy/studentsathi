@@ -30,7 +30,7 @@
         kpi('submission_rate', pct(k.submission_rate), 'Closed assignments that were handed in', state(k.submission_rate, 60));
 
         $('trendNote').textContent = 'last ' + d.weeks + ' weeks';
-        SSChart.line($('cTrend'), { labels: d.trend.labels, max: 100, min: 40, suffix: '%', height: 260, threshold: d.required, thresholdLabel: 'Required ' + d.required + '%',
+        SSChart.line($('cTrend'), { labels: d.trend.labels, max: 100, min: 0, suffix: '%', height: 260, threshold: d.required, thresholdLabel: 'Required ' + d.required + '%',
             label: 'Attendance by week', empty: 'No attendance was marked in this period.',
             series: [{ name: 'Attended', data: d.trend.percent }, { name: 'Late', data: d.trend.late, color: 'var(--warn)' }] });
         SSChart.donut($('cStatus'), { caption: 'marks', label: 'Attendance marks by status', empty: 'No attendance was marked in this period.', items: [
